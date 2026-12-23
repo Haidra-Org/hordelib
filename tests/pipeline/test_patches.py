@@ -27,6 +27,7 @@ from hordelib.pipeline.patches import (
     insert_lora_chain,
     insert_model_sampling_shift,
     insert_remix_image_chain,
+    insert_seamless_tiling,
     qr_layout_params,
     qr_params_from_extra_texts,
     rewire_cascade_img2img,
@@ -186,6 +187,68 @@ class TestInsertModelSamplingShift:
         before = json.dumps(graph, default=str, sort_keys=True)
         insert_model_sampling_shift(graph, 2.0)
         assert json.dumps(graph, default=str, sort_keys=True) == before
+
+
+class TestInsertSeamlessTiling:
+    def test_the_model_node_wraps_whatever_feeds_the_sampler(self):
+        graph = _graph("qwen")
+        model_source = list(graph["sampler"]["inputs"]["model"])
+
+        insert_seamless_tiling(graph)
+
+        assert graph["seamless_tiling"]["class_type"] == "SeamlessTiling"
+        assert graph["seamless_tiling"]["inputs"] == {"model": model_source, "tile_x": True, "tile_y": True}
+        assert graph["sampler"]["inputs"]["model"] == ["seamless_tiling", 0]
+
+    def test_the_model_node_sits_on_top_of_the_lora_chain_and_the_shift(self):
+        graph = _graph("qwen")
+        insert_lora_chain(graph, [ResolvedLora(filename="a.safetensors", strength_model=1.0, strength_clip=1.0)])
+        insert_model_sampling_shift(graph, 3.0, node=FlowShiftNode.AURA_FLOW)
+
+        insert_seamless_tiling(graph)
+
+        assert graph["seamless_tiling"]["inputs"]["model"] == ["model_sampling_aura_flow", 0]
+        assert graph["model_sampling_aura_flow"]["inputs"]["model"] == ["lora_0", 0]
+        assert graph["sampler"]["inputs"]["model"] == ["seamless_tiling", 0]
+
+    def test_flux_targets(self):
+        graph = _flux_graph()
+        model_source = list(graph["cfg_guider"]["inputs"]["model"])
+
+        insert_seamless_tiling(graph, flux=True)
+
+        assert graph["seamless_tiling"]["inputs"]["model"] == model_source
+        assert graph["cfg_guider"]["inputs"]["model"] == ["seamless_tiling", 0]
+        assert graph["basic_scheduler"]["inputs"]["model"] == ["seamless_tiling", 0]
+
+    def test_the_vae_node_feeds_every_input_that_read_the_vae(self):
+        graph = _flux_graph()
+        vae_source = list(graph["vae_decode"]["inputs"]["vae"])
+        assert graph["vae_encode"]["inputs"]["vae"] == vae_source
+
+        insert_seamless_tiling(graph, flux=True)
+
+        assert graph["seamless_tiling_vae"]["class_type"] == "SeamlessTilingVAE"
+        assert graph["seamless_tiling_vae"]["inputs"] == {"vae": vae_source, "tile_x": True, "tile_y": True}
+        assert graph["vae_decode"]["inputs"]["vae"] == ["seamless_tiling_vae", 0]
+        assert graph["vae_encode"]["inputs"]["vae"] == ["seamless_tiling_vae", 0]
+
+    def test_a_split_vae_loader_is_wrapped(self):
+        graph = _graph("z_image")
+
+        insert_seamless_tiling(graph)
+
+        assert graph["seamless_tiling_vae"]["inputs"]["vae"] == ["vae_loader", 0]
+        assert graph["vae_decode"]["inputs"]["vae"] == ["seamless_tiling_vae", 0]
+
+    def test_every_inserted_input_is_declared_by_its_node(self):
+        graph = _flux_graph()
+        insert_seamless_tiling(graph, flux=True)
+
+        schemas = load_node_input_schemas()
+        for title in ("seamless_tiling", "seamless_tiling_vae"):
+            node = graph[title]
+            assert set(node["inputs"]) <= schemas[node["class_type"]].all_inputs
 
 
 class TestRewireImg2Img:

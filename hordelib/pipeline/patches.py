@@ -161,6 +161,55 @@ def insert_model_sampling_shift(
     reconnect_input(graph, "basic_scheduler.model", FLOW_SHIFT_NODE)
 
 
+SEAMLESS_TILING_NODE = "seamless_tiling"
+"""Title of the ``SeamlessTiling`` node inserted to wrap a transformer model around the image edges."""
+
+SEAMLESS_TILING_VAE_NODE = "seamless_tiling_vae"
+"""Title of the ``SeamlessTilingVAE`` node inserted to wrap the VAE's encode and decode around the image edges."""
+
+
+def insert_seamless_tiling(graph: GraphDict, *, flux: bool = False) -> None:
+    """Insert ComfyUI's seamless tiling nodes between the model and the VAE and their consumers.
+
+    ``SeamlessTiling`` returns a clone of the model whose attention wraps around both image edges, and
+    ``SeamlessTilingVAE`` a clone of the VAE that pads its input from the opposite edge and crops the
+    result. Both act on clones, so a component served from the cache is left as loaded. The model node
+    goes between whatever currently feeds the sampling nodes (the loader, the last LoRA or a shift node)
+    and those nodes. The VAE node goes between the VAE's source and every input reading it, so an img2img
+    source is encoded, and its result decoded, with the same wrap.
+
+    Args:
+        graph: The pipeline graph to mutate.
+        flux: Whether this is a Flux pipeline (different model consumers).
+    """
+    model_consumers = ("cfg_guider", "basic_scheduler") if flux else ("sampler", "upscale_sampler")
+    model_source = next(
+        (graph[title]["inputs"]["model"] for title in model_consumers if title in graph),
+        None,
+    )
+    if model_source is not None:
+        graph[SEAMLESS_TILING_NODE] = {
+            "inputs": {"model": list(model_source), "tile_x": True, "tile_y": True},
+            "class_type": "SeamlessTiling",
+            "_meta": {"title": SEAMLESS_TILING_NODE},
+        }
+        for title in model_consumers:
+            reconnect_input(graph, f"{title}.model", SEAMLESS_TILING_NODE, output_index=0)
+
+    if "vae_decode" not in graph:
+        return
+    vae_source = list(graph["vae_decode"]["inputs"]["vae"])
+    for node in graph.values():
+        for input_name, value in node.get("inputs", {}).items():
+            if isinstance(value, list) and value == vae_source:
+                node["inputs"][input_name] = [SEAMLESS_TILING_VAE_NODE, 0]
+    graph[SEAMLESS_TILING_VAE_NODE] = {
+        "inputs": {"vae": vae_source, "tile_x": True, "tile_y": True},
+        "class_type": "SeamlessTilingVAE",
+        "_meta": {"title": SEAMLESS_TILING_VAE_NODE},
+    }
+
+
 def rewire_img2img(graph: GraphDict, *, flux: bool = False) -> None:
     """Feed the sampler from the VAE-encoded source image instead of the empty latent.
 

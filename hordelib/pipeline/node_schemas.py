@@ -28,13 +28,16 @@ _EXTRA_SNAPSHOT_CLASSES = (
     "HordeLoraLoader",
     "ModelSamplingAuraFlow",
     "ModelSamplingFlux",
+    "SeamlessTiling",
+    "SeamlessTilingVAE",
     "HordeConditioningOutput",
     "HordeConditioningInput",
     "HordeLatentOutput",
     "HordeLatentInput",
 )
 """Classes absent from the packaged graph files but inserted at runtime: ``HordeLoraLoader`` by the
-LoRA patch step, ``ModelSamplingAuraFlow`` and ``ModelSamplingFlux`` by the flow-shift patch step, and
+LoRA patch step, ``ModelSamplingAuraFlow`` and ``ModelSamplingFlux`` by the flow-shift patch step,
+``SeamlessTiling`` and ``SeamlessTilingVAE`` by the seamless-tiling patch step, and
 the disaggregated-stage IO nodes (:mod:`hordelib.nodes.node_stage_io`) by the stage-graph cut helpers
 (:mod:`hordelib.execution.stage_graph`)."""
 

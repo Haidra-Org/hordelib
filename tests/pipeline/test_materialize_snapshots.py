@@ -292,6 +292,29 @@ SNAPSHOT_CASES: list[tuple[str, dict[str, Any], ModelContext]] = [
         {"clip_skip": 2, "tiling": True},
         _context(SD1),
     ),
+    # Transformer baselines are tiled with ComfyUI's seamless tiling nodes, around the LoRA chain and the
+    # shift node. The loader's convolution tiling stays off.
+    ("flux_tiling", {"cfg_scale": 1.0, "ddim_steps": 4, "tiling": True}, _context(FLUX)),
+    (
+        "flux_img2img_loras_tiling",
+        {"source_processing": "img2img", "source_image": _rgb_image(), "denoising_strength": 0.8, "tiling": True},
+        _context(FLUX, resolved_loras=_TWO_LORAS, will_load_loras=True),
+    ),
+    ("qwen_tiling", {"tiling": True}, _context(QWEN)),
+    ("z_image_tiling", {"tiling": True}, _context(Z_IMAGE)),
+    # Anima shares the qwen graph but ComfyUI's node does not support it, so the loader's tiling stays.
+    (
+        "qwen_anima_tiling",
+        {"cfg_scale": 1.0, "ddim_steps": 8, "tiling": True},
+        _context(
+            ANIMA,
+            horde_model_name="Anima-Turbo-v1.1",
+            extra_files={
+                "text_encoders": "../text_encoders/qwen_3_06b_base.safetensors",
+                "vae": "../vae/qwen_image_vae.safetensors",
+            },
+        ),
+    ),
     (
         "sampler_scheduler_variant",
         {"sampler_name": "k_dpmpp_2m", "scheduler": "karras", "cfg_scale": 4.5, "ddim_steps": 24},

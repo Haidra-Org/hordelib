@@ -390,6 +390,22 @@
     ],
     "optional": []
   },
+  "SeamlessTiling": {
+    "required": [
+      "model",
+      "tile_x",
+      "tile_y"
+    ],
+    "optional": []
+  },
+  "SeamlessTilingVAE": {
+    "required": [
+      "vae",
+      "tile_x",
+      "tile_y"
+    ],
+    "optional": []
+  },
   "SetLatentNoiseMask": {
     "required": [
       "samples",

@@ -20,6 +20,7 @@ from hordelib.pipeline.families.image_gen.baselines import (
     main_loader_file_type,
     resolve_clip_type,
     resolve_flow_shift,
+    uses_native_seamless_tiling,
 )
 from hordelib.pipeline.graph import ComfyGraph
 from hordelib.pipeline.patches import (
@@ -30,6 +31,7 @@ from hordelib.pipeline.patches import (
     insert_lora_chain,
     insert_model_sampling_shift,
     insert_remix_image_chain,
+    insert_seamless_tiling,
     qr_layout_params,
     qr_params_from_extra_texts,
     rewire_cascade_img2img,
@@ -52,6 +54,7 @@ __all__ = [
     "apply_cascade_stage_models",
     "apply_qr_layout",
     "apply_remix_chain",
+    "apply_seamless_tiling",
     "apply_upscale_sampler_steps",
     "split_component_loader_inputs",
 ]
@@ -111,6 +114,20 @@ def apply_flow_shift(graph: ComfyGraph, payload: ImageGenPayload, context: Model
     """
     node, shift = resolve_flow_shift(context.baseline, context.horde_model_name, payload.flow_shift)
     insert_model_sampling_shift(graph.raw, shift, node=node)
+
+
+def apply_seamless_tiling(graph: ComfyGraph, payload: ImageGenPayload, context: ModelContext) -> None:
+    """Tile a transformer baseline with ComfyUI's seamless tiling nodes in place of the loader's tiling.
+
+    The loader tiles by switching its components' convolutions to circular padding, which a transformer
+    does not have. For a baseline supported by ComfyUI's node, the loader's tiling is turned off and the nodes
+    are inserted after the LoRA chain and the shift node, so they wrap the model produced by both. Every
+    other baseline keeps the loader's tiling.
+    """
+    if not payload.tiling or not uses_native_seamless_tiling(context.baseline):
+        return
+    graph.set_input("model_loader.seamless_tiling_enabled", False)
+    insert_seamless_tiling(graph.raw, flux=context.baseline in FLUX_BASELINES)
 
 
 def apply_component_loaders(graph: ComfyGraph, payload: ImageGenPayload, context: ModelContext) -> None:
@@ -329,6 +346,7 @@ def apply_layerdiffuse_transparency(graph: ComfyGraph, payload: ImageGenPayload,
 IMAGE_PATCH_STEPS: tuple[PatchStep[ImageGenPayload, ModelContext], ...] = (
     apply_lora_chain,
     apply_flow_shift,
+    apply_seamless_tiling,
     apply_main_model,
     apply_component_loaders,
     apply_cascade_stage_models,

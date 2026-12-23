@@ -619,6 +619,26 @@ flux graphs get a `ModelSamplingFlux` inserted between the model (or the last Lo
 nodes, with `base_shift` and `max_shift` set equal so the node's area interpolation is constant and
 the requested value is the shift the model runs with. Unset leaves every graph exactly as it was.
 
+## Seamless tiling
+
+A tiling request is served in one of two ways, chosen by the model's baseline
+(`BaselineProfile.native_seamless_tiling`, read through `uses_native_seamless_tiling`).
+
+- **Convolutional baselines** (Stable Diffusion 1.x, 2.x and XL): `HordeCheckpointLoader` switches the
+  padding mode of every `Conv2d` in the UNet and the VAE to circular, and resets it on the next load
+  without tiling.
+- **Transformer baselines** (Flux, Qwen-Image, Krea 2, MOSS-Image, Z-Image): a transformer does not have
+  convolutions whose padding could wrap, so the loader's tiling leaves seams in its output. The
+  `apply_seamless_tiling` patch step turns the loader's tiling off and inserts ComfyUI's nodes.
+  `SeamlessTiling` goes between the model (after the LoRA chain and the shift node) and the sampling
+  nodes, and wraps the model's attention around both image edges. `SeamlessTilingVAE` goes between the
+  VAE's source and every input reading it, and pads each encode and decode from the opposite edge
+  before cropping the result. Both nodes act on clones, so a cached component is left as loaded and
+  does not need a reset afterwards.
+
+A baseline joins the second group only when ComfyUI's `SeamlessTiling` node supports its model class.
+Anima shares the Qwen graph and is not supported there, so it keeps the loader's tiling.
+
 ## Removed ComfyUI arguments
 
 ComfyUI's argument parser exits the process on an undefined flag, so an argument removed from

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 
+import numpy as np
 import PIL.Image
 import pytest
 from loguru import logger
@@ -254,3 +255,24 @@ def check_list_images_similarity(
         pytest.skip(complete_error_message)
 
     return True
+
+
+def wrap_edge_step_ratio(image: PIL.Image.Image) -> float:
+    """Return the mean pixel step across the image's wrap-around edges over the mean step inside it.
+
+    An image that tiles seamlessly continues across its edges, so the ratio is about 1. Opposite edges
+    of an ordinary image are unrelated, and the ratio is well above 1.
+    """
+    pixels = np.asarray(image.convert("RGB"), dtype=np.float32)
+    wrap_step = (np.abs(pixels[:, 0] - pixels[:, -1]).mean() + np.abs(pixels[0] - pixels[-1]).mean()) / 2
+    interior_step = (np.abs(np.diff(pixels, axis=1)).mean() + np.abs(np.diff(pixels, axis=0)).mean()) / 2
+    return float(wrap_step / interior_step)
+
+
+def save_repeated_preview(image: PIL.Image.Image, path: str) -> None:
+    """Save *image* repeated two by two, so a seam at a wrap-around edge shows in the middle of the picture."""
+    repeated = PIL.Image.new("RGB", (image.width * 2, image.height * 2))
+    for offset_x in (0, image.width):
+        for offset_y in (0, image.height):
+            repeated.paste(image, (offset_x, offset_y))
+    repeated.save(path, quality=100)

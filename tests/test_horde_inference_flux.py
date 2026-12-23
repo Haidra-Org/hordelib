@@ -6,7 +6,12 @@ from PIL import Image
 from hordelib.horde import HordeLib
 from hordelib.shared_model_manager import SharedModelManager
 
-from .testing_shared_functions import check_list_inference_images_similarity, check_single_inference_image_similarity
+from .testing_shared_functions import (
+    check_list_inference_images_similarity,
+    check_single_inference_image_similarity,
+    save_repeated_preview,
+    wrap_edge_step_ratio,
+)
 
 
 class TestHordeInferenceFlux:
@@ -45,6 +50,57 @@ class TestHordeInferenceFlux:
         assert check_single_inference_image_similarity(
             f"images_expected/{img_filename}",
             pil_image,
+        )
+
+    @pytest.mark.default_flux1_model
+    def test_flux_schnell_fp8_seamless_tiling(
+        self,
+        hordelib_instance: HordeLib,
+        flux1_schnell_fp8_base_model_name: str,
+    ):
+        """A tiling request wraps a Flux model's output around both image edges.
+
+        Flux uses the split sampling nodes and the checkpoint's VAE, so its tiling nodes connect to
+        different inputs from those of the standard sampler graph. The step across each wrap-around edge equals
+        an interior step on a tiled image and is well above one on the untiled control.
+        """
+        data = {
+            "sampler_name": "k_euler",
+            "cfg_scale": 1,
+            "denoising_strength": 1.0,
+            "seed": 13122,
+            "height": 1024,
+            "width": 1024,
+            "karras": False,
+            "hires_fix": False,
+            "clip_skip": 1,
+            "control_type": None,
+            "image_is_control": False,
+            "return_control_map": False,
+            "prompt": (
+                "a seamless repeating pattern of mossy cobblestones and small wildflowers, top-down, high detail"
+            ),
+            "ddim_steps": 4,
+            "n_iter": 1,
+            "model": flux1_schnell_fp8_base_model_name,
+        }
+
+        tiled_image = hordelib_instance.basic_inference_single_image({**data, "tiling": True}).image
+        assert isinstance(tiled_image, Image.Image)
+        tiled_image.save("images/flux_schnell_fp8_seamless_tiling.png", quality=100)
+        save_repeated_preview(tiled_image, "images/flux_schnell_fp8_seamless_tiling_2x2.png")
+
+        untiled_image = hordelib_instance.basic_inference_single_image({**data, "tiling": False}).image
+        assert isinstance(untiled_image, Image.Image)
+
+        tiled_ratio = wrap_edge_step_ratio(tiled_image)
+        untiled_ratio = wrap_edge_step_ratio(untiled_image)
+        print(f"wrap-edge step ratio: tiled={tiled_ratio:.2f} untiled={untiled_ratio:.2f}")
+
+        assert tiled_ratio < 1.3, f"the tiled image has a seam at its wrap-around edges ({tiled_ratio:.2f})"
+        assert untiled_ratio > 1.5, (
+            f"the untiled control wraps almost as smoothly as a tiled image ({untiled_ratio:.2f}), so the "
+            "check does not show that tiling was applied"
         )
 
     @pytest.mark.default_flux1_model

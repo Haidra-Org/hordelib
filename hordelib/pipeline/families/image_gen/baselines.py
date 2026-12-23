@@ -39,6 +39,7 @@ __all__ = [
     "main_loader_file_type",
     "resolve_clip_type",
     "resolve_flow_shift",
+    "uses_native_seamless_tiling",
 ]
 
 
@@ -68,6 +69,9 @@ class BaselineProfile:
     """The shift node this baseline's graph takes; None for a baseline whose sampling has no shift."""
     default_flow_shift: float | None = None
     """The shift applied when the payload requests none; None leaves the model unshifted."""
+    native_seamless_tiling: bool = False
+    """Whether ComfyUI's ``SeamlessTiling`` node wraps this baseline's diffusion model around the image
+    edges. A baseline without it is tiled through the padding mode of its convolutions instead."""
 
 
 @dataclass(frozen=True)
@@ -130,16 +134,19 @@ IMAGE_BASELINE_PROFILES: MappingProxyType[KNOWN_IMAGE_GENERATION_BASELINE, Basel
                 baseline=KNOWN_IMAGE_GENERATION_BASELINE.flux_1,
                 force_load_skip_classes=("Flux",),
                 flow_shift_node=FlowShiftNode.FLUX,
+                native_seamless_tiling=True,
             ),
             BaselineProfile(
                 baseline=KNOWN_IMAGE_GENERATION_BASELINE.flux_schnell,
                 force_load_skip_classes=("Flux",),
                 flow_shift_node=FlowShiftNode.FLUX,
+                native_seamless_tiling=True,
             ),
             BaselineProfile(
                 baseline=KNOWN_IMAGE_GENERATION_BASELINE.flux_dev,
                 force_load_skip_classes=("Flux",),
                 flow_shift_node=FlowShiftNode.FLUX,
+                native_seamless_tiling=True,
             ),
             BaselineProfile(
                 baseline=KNOWN_IMAGE_GENERATION_BASELINE.qwen_image,
@@ -150,18 +157,21 @@ IMAGE_BASELINE_PROFILES: MappingProxyType[KNOWN_IMAGE_GENERATION_BASELINE, Basel
                 # The shift Qwen-Image is served with; carried as a float artifact of the workflow
                 # the graph was exported from, kept exactly so the submitted prompt is unchanged.
                 default_flow_shift=3.1000000000000005,
+                native_seamless_tiling=True,
             ),
             BaselineProfile(
                 baseline=KNOWN_IMAGE_GENERATION_BASELINE.krea2_turbo,
                 loader=LoaderKind.UNET,
                 force_load_skip_classes=("Krea2",),
                 clip_type="krea2",
+                native_seamless_tiling=True,
             ),
             BaselineProfile(
                 baseline=KNOWN_IMAGE_GENERATION_BASELINE.moss_image,
                 loader=LoaderKind.UNET,
                 force_load_skip_classes=("MOSSImage",),
                 clip_type="moss_image",
+                native_seamless_tiling=True,
             ),
             BaselineProfile(
                 baseline=KNOWN_IMAGE_GENERATION_BASELINE.anima,
@@ -177,6 +187,7 @@ IMAGE_BASELINE_PROFILES: MappingProxyType[KNOWN_IMAGE_GENERATION_BASELINE, Basel
                 # Z-Image (incl. Z-Image-Turbo) loads as comfy's Lumina2 model_base class.
                 force_load_skip_classes=("Lumina2",),
                 clip_type="lumina2",
+                native_seamless_tiling=True,
             ),
         )
     },
@@ -235,6 +246,18 @@ def resolve_flow_shift(
     if profile is None:
         return None, requested
     return profile.flow_shift_node, requested if requested is not None else profile.default_flow_shift
+
+
+def uses_native_seamless_tiling(baseline: KNOWN_IMAGE_GENERATION_BASELINE | str | None) -> bool:
+    """Return whether a model of *baseline* is tiled with ComfyUI's seamless tiling nodes.
+
+    Those nodes wrap a transformer's attention and the VAE's input around the image edges. A transformer
+    does not have convolutions with a padding mode to switch, so the loader's convolution tiling leaves
+    its output with seams. A baseline that is not supported by ComfyUI's node keeps the loader's
+    convolution tiling.
+    """
+    profile = _profile_for(baseline)
+    return profile is not None and profile.native_seamless_tiling
 
 
 UNET_LOADER_BASELINES: frozenset[KNOWN_IMAGE_GENERATION_BASELINE] = frozenset(

@@ -39,6 +39,10 @@ its members is a variable rather than a second graph:
   `BaselineProfile.clip_type`, overridden per model by `IMAGE_MODEL_OVERRIDES`. The component
   lane loads a standalone text encoder through the same resolver, so a shared encoder module is
   wrapped exactly as the pipeline would have wrapped it.
+- **Seamless tiling.** Set `BaselineProfile.native_seamless_tiling=True` when ComfyUI's
+  `SeamlessTiling` node supports the baseline's model class (its description lists them). The
+  `apply_seamless_tiling` step then inserts that node and `SeamlessTilingVAE` for a tiling request.
+  Left False, the loader tiles through convolution padding, which does not change a transformer's output.
 - **Flow shift.** The shift node is inserted on demand (`apply_flow_shift`), never carried in
   the graph: `resolve_flow_shift` names the node the baseline uses (`ModelSamplingAuraFlow` for
   qwen, `ModelSamplingFlux` for flux) and the shift to apply, which is the payload's
