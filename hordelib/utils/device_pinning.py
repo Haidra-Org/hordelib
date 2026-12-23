@@ -16,8 +16,63 @@ it so that backend-specific masking details stay in one place.
 from __future__ import annotations
 
 import os
+import warnings
+from collections.abc import Sequence
+
+from loguru import logger
 
 from hordelib.utils.torch_memory import AcceleratorKind
+
+DIRECTML_ARGUMENT = "--directml"
+"""The ComfyUI command-line flag that selected a DirectML device. ComfyUI no longer defines it."""
+
+_DIRECTML_IGNORED_MESSAGE = (
+    "DirectML is deprecated and the request for it is ignored. ComfyUI removed its DirectML backend, so this "
+    "process uses the device selected by torch, which is the CPU on a torch build without another accelerator. "
+    "A later release will reject the option. Remove it from your configuration."
+)
+
+
+def warn_directml_ignored() -> None:
+    """Warn that a DirectML request is accepted and has no effect."""
+    warnings.warn(_DIRECTML_IGNORED_MESSAGE, DeprecationWarning, stacklevel=3)
+    logger.warning(_DIRECTML_IGNORED_MESSAGE)
+
+
+def _is_device_index(argument: str) -> bool:
+    try:
+        int(argument)
+    except ValueError:
+        return False
+    return True
+
+
+def strip_directml_arguments(arguments: Sequence[str]) -> list[str]:
+    """Return *arguments* without the DirectML flag, in each spelling accepted by ComfyUI's parser.
+
+    The flag had an optional integer value, so ``--directml``, ``--directml N`` and ``--directml=N`` are all
+    removed. ComfyUI's argument parser exits the process on an undefined flag, so the flag must not reach
+    it. When a flag was removed, the function warns once through :func:`warn_directml_ignored`.
+    """
+    kept: list[str] = []
+    removed = False
+    skip_value = False
+    for argument in arguments:
+        if skip_value:
+            skip_value = False
+            if _is_device_index(argument):
+                continue
+        if argument == DIRECTML_ARGUMENT:
+            removed = True
+            skip_value = True
+            continue
+        if argument.startswith(f"{DIRECTML_ARGUMENT}="):
+            removed = True
+            continue
+        kept.append(argument)
+    if removed:
+        warn_directml_ignored()
+    return kept
 
 
 def _resolve_physical_id(env_var: str, logical_index: int) -> str:
@@ -73,7 +128,8 @@ def device_pin_env(kind: AcceleratorKind, index: int) -> tuple[dict[str, str], l
         A 2-tuple ``(env_vars, extra_args)`` where ``env_vars`` is a dict to merge into
         ``os.environ`` and ``extra_args`` is a list of CLI arguments to append to
         ``extra_comfyui_args``. Either or both may be empty when the backend needs no masking
-        (cpu, mps).
+        (cpu, mps). DirectML is deprecated. For it, the function does not return any masking and
+        warns that the request is ignored.
     """
     if kind is AcceleratorKind.cuda:
         physical = _resolve_physical_id("CUDA_VISIBLE_DEVICES", index)
@@ -89,8 +145,10 @@ def device_pin_env(kind: AcceleratorKind, index: int) -> tuple[dict[str, str], l
         return {"ZE_AFFINITY_MASK": physical}, []
 
     if kind is AcceleratorKind.directml:
-        # DirectML device selection happens via a ComfyUI CLI flag, not an env var.
-        return {}, ["--directml", str(index)]
+        # ComfyUI no longer defines the flag that selected a DirectML device, and its parser exits on an
+        # unknown flag, so the request is accepted without an argument.
+        warn_directml_ignored()
+        return {}, []
 
     # cpu and mps have no multi-device isolation mechanism; masking is a no-op.
     return {}, []

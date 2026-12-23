@@ -243,6 +243,7 @@ def _sample_in_prompt(graph: dict[str, dict[str, Any]], finished: tuple[str, ...
     from comfy_execution.utils import CurrentNodeContext
 
     progress.reset_progress_state(_PROMPT_ID, DynamicPrompt(graph))
+    progress.activate_progress_state(_PROMPT_ID)
     for node_id in finished:
         progress.get_progress_state().finish_progress(node_id)
     with CurrentNodeContext(_PROMPT_ID, "sampler"):

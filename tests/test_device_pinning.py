@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 
-from hordelib.utils.device_pinning import device_pin_env
+from hordelib.utils.device_pinning import device_pin_env, strip_directml_arguments
 from hordelib.utils.torch_memory import AcceleratorKind
 
 # --- No pre-existing env vars (logical == physical) ---
@@ -43,11 +43,38 @@ def test_xpu_no_preexisting_env(monkeypatch: pytest.MonkeyPatch, index: int) -> 
 
 
 @pytest.mark.parametrize("index", [0, 1])
-def test_directml_returns_cli_arg_no_env(index: int) -> None:
-    env, args = device_pin_env(AcceleratorKind.directml, index)
+def test_directml_is_accepted_and_ignored_with_a_warning(index: int) -> None:
+    with pytest.warns(DeprecationWarning, match="DirectML is deprecated"):
+        env, args = device_pin_env(AcceleratorKind.directml, index)
 
     assert env == {}
-    assert args == ["--directml", str(index)]
+    assert args == []
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (["--directml"], []),
+        (["--directml", "0"], []),
+        (["--directml", "-1"], []),
+        (["--directml=1"], []),
+        (["--reserve-vram", "1.4", "--directml", "0", "--novram"], ["--reserve-vram", "1.4", "--novram"]),
+        (["--directml", "--novram"], ["--novram"]),
+        (["--directml=0", "--directml", "1"], []),
+    ],
+)
+def test_strip_directml_arguments_removes_every_spelling(arguments: list[str], expected: list[str]) -> None:
+    with pytest.warns(DeprecationWarning, match="DirectML is deprecated"):
+        assert strip_directml_arguments(arguments) == expected
+
+
+def test_strip_directml_arguments_leaves_other_arguments_without_a_warning(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    arguments = ["--reserve-vram", "1.4", "--use-pytorch-cross-attention"]
+
+    assert strip_directml_arguments(arguments) == arguments
+    assert not [warning for warning in recwarn if issubclass(warning.category, DeprecationWarning)]
 
 
 def test_cpu_is_noop() -> None:

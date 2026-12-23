@@ -1,11 +1,12 @@
 """The headless stand-in ComfyUI's executor uses in place of a real PromptServer.
 
 ComfyUI's ``PromptExecutor`` takes an ``ExecutionServer`` protocol object. It reads and writes
-``client_id`` (assigned from ``extra_data`` each run), writes ``last_node_id`` as nodes execute,
-reads ``sockets_metadata`` when preview images are enabled, and delivers every execution event
-through ``send_sync``. The protocol also includes ``queue_updated`` for queue-owning callers;
-there is no external queue in the embedded bridge, so that notification is a no-op here. This
-contract is pinned against the vendored ComfyUI by ``tests/test_comfy_contract_drift.py``.
+``client_id`` (assigned from ``extra_data`` each run), writes ``last_node_id`` as nodes execute and
+``last_prompt_id`` when a prompt starts executing nodes, reads ``sockets_metadata`` when preview
+images are enabled, and delivers every execution event through ``send_sync``. The protocol also
+includes ``queue_updated`` for queue-owning callers. The embedded bridge does not have an external
+queue, so that notification is a no-op here. This contract is pinned against the vendored ComfyUI by
+``tests/test_comfy_contract_drift.py``.
 
 [`HeadlessComfyServer`][hordelib.execution.server_shim.HeadlessComfyServer] names that contract
 as a real class instead of duck-typing the bridge object itself, and forwards events to a
@@ -40,6 +41,7 @@ class HeadlessComfyServer:
 
     client_id: str | None
     last_node_id: str | None
+    last_prompt_id: str | None
     sockets_metadata: dict[str, dict[str, typing.Any]]
     _event_listener: _EventListener
 
@@ -51,6 +53,7 @@ class HeadlessComfyServer:
         """
         self.client_id = None
         self.last_node_id = None
+        self.last_prompt_id = None
         self.sockets_metadata = {}
         self._event_listener = event_listener
 

@@ -45,7 +45,9 @@ about; extend the typed event layer (``hordelib.execution.comfy_events``) before
 this set.
 """
 
-_EXPECTED_SERVER_SURFACE = frozenset({"client_id", "last_node_id", "sockets_metadata", "send_sync", "queue_updated"})
+_EXPECTED_SERVER_SURFACE = frozenset(
+    {"client_id", "last_node_id", "last_prompt_id", "sockets_metadata", "send_sync", "queue_updated"},
+)
 """The complete server surface ComfyUI's executor touches when running headless.
 
 ``client_id`` is read and written (``execute_async`` assigns it from ``extra_data``),
@@ -71,6 +73,7 @@ class _StrictRecordingServer:
     def __init__(self) -> None:
         self.client_id: str | None = None
         self.last_node_id: str | None = None
+        self.last_prompt_id: str | None = None
         self.sockets_metadata: dict[str, Any] = {}
         self.events: list[tuple[str, dict[str, Any], str | None]] = []
 
@@ -186,6 +189,27 @@ def test_headless_import_rejects_asset_lifecycle_flags(flag: str) -> None:
         do_comfy_import(extra_comfyui_args=[flag])
 
 
+def test_headless_import_drops_the_directml_flag_before_comfy_parses_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ComfyUI's parser exits on the flag, so it is removed from both argument sources with a warning.
+
+    The asset flag stops the import before ComfyUI is imported a second time, and its error lists the
+    arguments that were about to be passed on.
+    """
+    import sys
+
+    from hordelib.comfy_horde import do_comfy_import
+
+    monkeypatch.setattr(sys, "argv", ["prog", "--directml=1"])
+    with (
+        pytest.warns(DeprecationWarning, match="DirectML is deprecated"),
+        pytest.raises(ValueError, match="asset subsystem") as raised,
+    ):
+        do_comfy_import(extra_comfyui_args=["--directml", "0", "--enable-assets"])
+
+    assert sys.argv == ["prog"]
+    assert "directml" not in str(raised.value)
+
+
 def _mini_graph(output_class_type: str = "HordeImageOutput") -> dict[str, Any]:
     """Create a CPU-only API-format graph: EmptyImage feeding a single output node."""
     return {
@@ -235,12 +259,12 @@ class TestMiniExecutionRoundTrip:
 
         server = _StrictRecordingServer()
         executor = _build_executor(server)
-        executor.execute(graph, "drift-test-prompt", {"client_id": "drift-test-client"}, output_node_ids)
+        run = executor.execute(graph, "drift-test-prompt", {"client_id": "drift-test-client"}, output_node_ids)
 
         # The executor's post-run attributes are the bridge's output-retrieval channel.
-        assert executor.success is True
-        assert isinstance(executor.status_messages, list)
-        history_result = getattr(executor, "history_result", None)
+        assert run.success is True
+        assert isinstance(run.status_messages, list)
+        history_result = getattr(run, "history_result", None)
         assert history_result is not None, "PromptExecutor.history_result was not assigned after execute()"
         assert set(history_result) >= {"outputs", "meta"}
 
@@ -357,9 +381,9 @@ class TestMiniExecutionRoundTrip:
 
             server = _StrictRecordingServer()
             executor = _build_executor(server)
-            executor.execute(graph, "drift-test-error-prompt", {"client_id": "drift-test-client"}, valid[2])
+            run = executor.execute(graph, "drift-test-error-prompt", {"client_id": "drift-test-client"}, valid[2])
 
-            assert executor.success is False
+            assert run.success is False
 
             error_messages = [data for label, data, _ in server.events if label == "execution_error"]
             assert len(error_messages) == 1, "expected exactly one execution_error event"
@@ -384,12 +408,12 @@ class TestMiniExecutionRoundTrip:
 
             # history_result is still assigned on the handled-error path (the loop break falls
             # through to the assignment); the failed output node simply has no entry.
-            history_result = getattr(executor, "history_result", None)
+            history_result = getattr(run, "history_result", None)
             assert history_result is not None
             assert "output_image" not in history_result["outputs"]
 
             # status_messages carries the same error payload for post-run retrieval.
-            status_error_events = [data for event, data in executor.status_messages if event == "execution_error"]
+            status_error_events = [data for event, data in run.status_messages if event == "execution_error"]
             assert len(status_error_events) == 1
         finally:
             execution.nodes.NODE_CLASS_MAPPINGS.pop(_FAILING_NODE_CLASS_TYPE, None)
@@ -575,9 +599,9 @@ class TestCastBufferRelease:
         try:
             server = _StrictRecordingServer()
             executor = _build_executor(server)
-            executor.execute(graph, "cast-buffer-prompt", {"client_id": "drift-test-client"}, ["probe"])
+            run = executor.execute(graph, "cast-buffer-prompt", {"client_id": "drift-test-client"}, ["probe"])
 
-            assert executor.success is True
+            assert run.success is True
             assert _CastBufferProbeNode.held_at_start == [0]
             assert comfy.model_management.STREAM_CAST_BUFFERS == {}
         finally:
@@ -657,22 +681,25 @@ class TestV3CanaryNode:
 class TestProgressLifecyclePins:
     """Why the bridge keeps the global progress hook instead of the ProgressRegistry."""
 
-    def test_reset_progress_state_discards_registered_handlers(self, init_horde: None) -> None:
+    def test_a_progress_registry_and_its_handlers_live_for_one_prompt(self, init_horde: None) -> None:
         from comfy_execution import progress
-
-        registry_before = progress.get_progress_state()
-        handler = progress.CLIProgressHandler()
-        progress.add_progress_handler(handler)
-        assert handler.name in progress.get_progress_state().handlers
-
         from comfy_execution.graph import DynamicPrompt
 
-        progress.reset_progress_state("drift-test", DynamicPrompt({}))
+        progress.reset_progress_state("drift-test", DynamicPrompt({}), "drift-test-client")
+        try:
+            registry = progress.progress_registries["drift-test"]
+            assert registry.client_id == "drift-test-client"
+            progress.activate_progress_state("drift-test")
+            assert progress.get_progress_state() is registry
+            handler = progress.CLIProgressHandler()
+            progress.add_progress_handler(handler)
+            assert handler.name in registry.handlers
+        finally:
+            progress.clear_progress_state("drift-test")
 
-        registry_after = progress.get_progress_state()
-        assert registry_after is not registry_before
-        assert handler.name not in registry_after.handlers, (
-            "reset_progress_state now preserves handlers; the ProgressRegistry may have become "
+        assert "drift-test" not in progress.progress_registries
+        assert progress.get_progress_state() is not registry, (
+            "a prompt's ProgressRegistry now outlives the prompt. The ProgressRegistry may have become "
             "a viable persistent coupling point (revisit the global-hook decision)"
         )
 
@@ -1341,13 +1368,13 @@ class TestMemoryModeGatePins:
             monkeypatch.setattr(comfy.model_management, "unload_all_models", lambda mode=mode: calls.append(mode))
 
             executor = _build_executor(_StrictRecordingServer())
-            executor.execute(
+            run = executor.execute(
                 graph,
                 f"drift-test-mode-{mode}",
                 {"client_id": "drift-test-client"},
                 output_node_ids,
             )
-            assert executor.success is True
+            assert run.success is True
 
             observed[mode] = calls.count(mode)
 
@@ -1458,10 +1485,12 @@ class TestExecutorCacheReleasePins:
         executor.execute(graph, "drift-test-cycle", {"client_id": "drift-test-client"}, _validate(graph)[2])
 
         outputs = executor.caches.outputs
-        assert outputs.initialized is True, "BasicCache.initialized is no longer set by set_prompt"
+        assert set(outputs.prompts) == {"drift-test-cycle"}, (
+            "BasicCache.prompts no longer keeps the finished run's binding"
+        )
         assert outputs.cache, "the outputs cache holds no entries after a run. Re-check what a run leaves behind"
 
-        is_changed_cache = outputs.is_changed_cache
+        _dynprompt, cache_key_set, is_changed_cache = outputs.prompts["drift-test-cycle"]
         assert isinstance(is_changed_cache, execution.IsChangedCache), (
             "BasicCache.is_changed_cache is no longer the run's execution.IsChangedCache"
         )
@@ -1469,17 +1498,18 @@ class TestExecutorCacheReleasePins:
             "IsChangedCache.outputs_cache no longer points back at the outputs cache. The cycle the release cuts "
             "has moved, so find what now keeps a dropped executor's outputs alive"
         )
-        assert isinstance(outputs.cache_key_set, CacheKeySetInputSignature)
-        assert outputs.cache_key_set.is_changed_cache is is_changed_cache, (
+        assert isinstance(cache_key_set, CacheKeySetInputSignature)
+        assert cache_key_set.is_changed_cache is is_changed_cache, (
             "CacheKeySetInputSignature.is_changed_cache no longer holds the run's IsChangedCache"
         )
-        assert executor.caches.objects.is_changed_cache is is_changed_cache
+        assert executor.caches.objects.prompts["drift-test-cycle"][2] is is_changed_cache
 
         Comfy_Horde._release_executor_caches(executor)
 
         for cache in executor.caches.all:
             assert cache.cache == {}
             assert cache.subcaches == {}
+            assert cache.prompts == {}
         assert is_changed_cache.outputs_cache is None
 
     def test_a_run_frees_its_outputs_without_a_full_collect(

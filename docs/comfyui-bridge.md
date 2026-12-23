@@ -13,8 +13,9 @@ ComfyUI is designed to run behind its aiohttp `PromptServer`, but its executor o
 server-shaped object. hordelib runs the real `PromptExecutor` against
 `HeadlessComfyServer` (`hordelib/execution/server_shim.py`), a named class exposing exactly
 the surface the executor touches headless: `client_id` (assigned from `extra_data` each
-run), `last_node_id` (written per node), `sockets_metadata` (read only when previews are
-enabled), and `send_sync` (every execution event). That surface is pinned by a strict fake
+run), `last_node_id` (written per node), `last_prompt_id` (written when a prompt
+starts executing nodes), `sockets_metadata` (read only when previews are enabled), and
+`send_sync` (every execution event). That surface is pinned by a strict fake
 in `tests/test_comfy_contract_drift.py` that raises on any attribute access outside it, so
 growth in ComfyUI's server expectations is discovered as a named test failure.
 
@@ -26,17 +27,18 @@ within-run caching.
 
 ### Releasing a run's outputs
 
-A discarded executor does not free what its run produced. The outputs cache holds the run's
-`IsChangedCache`, whose `outputs_cache` points back at the outputs cache, so the model patchers
+A discarded executor does not free what its run produced. Each cache keeps a binding per prompt
+(`BasicCache.prompts`) that holds the prompt's `IsChangedCache`, whose `outputs_cache` points back at
+the outputs cache, so the model patchers
 a stock loader built, the conditioning, the latents and the decoded images are reachable only
 by the cyclic collector. ComfyUI also tracks loaded models by weak reference, so such a patcher
 stays in `current_loaded_models` until that collect. Without the release below, each stock-loader
 job would leave its text encoder in host memory until such a collect.
 
 The run path's `finally` block therefore ends every run, failed ones included, with two steps.
-`Comfy_Horde._release_executor_caches` clears the entries and subcaches of the outputs and objects
-caches and sets `IsChangedCache.outputs_cache` to `None`, which frees the run's outputs by reference
-counting. It runs after the end-of-job unload, so a stock loader's patcher is still alive when the
+`Comfy_Horde._release_executor_caches` clears the entries, subcaches and per-prompt bindings of the
+outputs and objects caches and sets each bound `IsChangedCache.outputs_cache` to `None`, which frees
+the run's outputs by reference counting. It runs after the end-of-job unload, so a stock loader's patcher is still alive when the
 unload walks the loaded set. `_collect_garbage_after_run` then calls `clear_gc_and_torch_cache`
 at most once per `POST_RUN_COLLECT_MIN_INTERVAL_SECONDS` (10 s, the spacing of ComfyUI's prompt
 worker), as a net for cycles the release does not know about. Every `clear_gc_and_torch_cache`
@@ -56,7 +58,7 @@ parses into a typed model.
 
 ## Output retrieval
 
-Artifacts are not scraped from events. After `execute()` returns, the executor exposes
+Artifacts are not scraped from events. `execute()` returns a `PromptRun` with
 `success`, `status_messages`, and `history_result` (`{"outputs": {node_title: ui_dict},
 "meta": ...}`); `Comfy_Horde._collect_run_result` turns those into a typed
 `PipelineRunResult` (`hordelib/execution/results.py`). Collection walks every list-valued
@@ -73,8 +75,8 @@ loudly, naming the node and the typed error summary, when a declared output prod
 nothing.
 
 Two ComfyUI behaviors this relies on, both pinned by the drift tests: `history_result` is
-assigned on the success and handled-error paths alike (only an exception escaping the
-executor leaves it unset), and cached output nodes are delivered into it only when the
+assigned on the success and handled-error paths alike (a run is not returned when an
+exception escapes the executor), and cached output nodes are delivered into it only when the
 server has a `client_id`, which is why `extra_data` always carries one.
 
 ## Progress channels
@@ -92,10 +94,11 @@ Three channels exist, in priority order:
    native hook.
 
 ComfyUI's newer `ProgressRegistry`/`ProgressHandler` API was evaluated and deliberately not
-adopted: `reset_progress_state` discards all registered handlers inside every
-`execute_async`, so persisting a handler would require a new monkeypatch. The global hook
-is a public, stable seam. The drift tests pin both facts so the decision is revisited if
-ComfyUI changes either.
+adopted: a registry and its handlers exist for one prompt only. `execute_async` creates the
+registry with ComfyUI's handler and clears it when the prompt ends, so a handler of ours
+would need a new monkeypatch to be registered for each run. The global hook is a
+public, stable seam. The drift tests pin both facts so the decision is revisited if ComfyUI
+changes either.
 
 ## Per-job measured VRAM footprint
 
@@ -616,6 +619,14 @@ flux graphs get a `ModelSamplingFlux` inserted between the model (or the last Lo
 nodes, with `base_shift` and `max_shift` set equal so the node's area interpolation is constant and
 the requested value is the shift the model runs with. Unset leaves every graph exactly as it was.
 
+## Removed ComfyUI arguments
+
+ComfyUI's argument parser exits the process on an undefined flag, so an argument removed from
+ComfyUI must not reach the parser. `--directml` is such a flag. `do_comfy_import` removes it from
+`sys.argv` and from `extra_comfyui_args` (`strip_directml_arguments`), and `device_pin_env` does not
+return an argument for `AcceleratorKind.directml`. Each logs a deprecation warning stating that the
+request is ignored and that the process uses the device selected by torch.
+
 ## Custom nodes: classic and V3
 
 The existing horde nodes (`hordelib/nodes/`) are classic-API (`NODE_CLASS_MAPPINGS` +
@@ -630,8 +641,8 @@ end-to-end modality recipe.
 ## Drift protection summary
 
 `tests/test_comfy_contract_drift.py` runs a real CPU-only execution round trip (no GPU, no
-models) against the pinned ComfyUI and pins: the `validate_prompt` 4-tuple, the executor
-result attributes, the event label set (and that every emitted event parses typed), the
+models) against the pinned ComfyUI and pins: the `validate_prompt` 4-tuple, the returned
+run's result attributes, the event label set (and that every emitted event parses typed), the
 error payload shape, the headless server surface, the progress-hook and registry
 lifecycles, the monkeypatched signatures, the folder_paths surface, the V3 canary, and the
 executor cache attributes the end-of-run release clears (with a run whose intermediate output must

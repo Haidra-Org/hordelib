@@ -317,7 +317,8 @@ def do_comfy_import(
     Args:
         force_normal_vram_mode: Request ComfyUI's normal VRAM behavior. Normal VRAM is now
             ComfyUI's default, so this only records the request.
-        extra_comfyui_args: Additional arguments for ComfyUI's command-line parser.
+        extra_comfyui_args: Additional arguments for ComfyUI's command-line parser. A DirectML flag,
+            here or in ``sys.argv``, is removed with a deprecation warning.
         disable_smart_memory: Disable ComfyUI's smart-memory behavior.
 
     Raises:
@@ -338,6 +339,12 @@ def do_comfy_import(
     global _comfy_free_memory, _comfy_cleanup_models, _comfy_soft_empty_cache
 
     global _comfy_interrupt_current_processing
+
+    from hordelib.utils.device_pinning import strip_directml_arguments
+
+    sys.argv[1:] = strip_directml_arguments(sys.argv[1:])
+    if extra_comfyui_args is not None:
+        extra_comfyui_args = strip_directml_arguments(extra_comfyui_args)
 
     requested_comfyui_args = (*sys.argv[1:], *(extra_comfyui_args or ()))
     unsupported_asset_args = _UNSUPPORTED_COMFY_ASSET_ARGUMENTS.intersection(requested_comfyui_args)
@@ -1147,11 +1154,11 @@ class Comfy_Horde:
     def _release_executor_caches(executor: typing.Any) -> None:
         """Drop the node outputs and node objects a finished run's executor holds, and cut its cache cycle.
 
-        ComfyUI's outputs cache points at the run's ``IsChangedCache``, whose ``outputs_cache`` points back at
-        it. A discarded executor's outputs, the stock loaders' model patchers among them, would otherwise live
-        until a generation-2 collect. Clearing the entries and cutting
-        that edge frees them by reference counting when the run ends. The attributes touched here are pinned by
-        ``tests/test_comfy_contract_drift.py``.
+        Each ComfyUI cache keeps, per prompt, the prompt's ``IsChangedCache``, whose ``outputs_cache`` points
+        back at the outputs cache. A discarded executor's outputs, the stock loaders' model patchers among them,
+        would otherwise live until a generation-2 collect. Clearing the entries and the per-prompt bindings and
+        cutting that edge frees them by reference counting when the run ends. The attributes touched here are
+        pinned by ``tests/test_comfy_contract_drift.py``.
         """
         from comfy_execution.caching import BasicCache
 
@@ -1159,9 +1166,9 @@ class Comfy_Horde:
             if isinstance(cache, BasicCache):
                 cache.cache.clear()
                 cache.subcaches.clear()
-        outputs_cache = executor.caches.outputs
-        if isinstance(outputs_cache, BasicCache) and outputs_cache.initialized:
-            outputs_cache.is_changed_cache.outputs_cache = None
+                for _dynprompt, _cache_key_set, is_changed_cache in cache.prompts.values():
+                    is_changed_cache.outputs_cache = None
+                cache.prompts.clear()
 
     _comfyui_callback: typing.Callable[[str, dict, str], None] | None = None
 
@@ -1177,7 +1184,7 @@ class Comfy_Horde:
     def send_sync(self, label: str, data: dict, sid: str | None = None) -> None:
         """Receive one execution event from ComfyUI, via the HeadlessComfyServer shim.
 
-        Artifact collection reads the executor's ``history_result`` after the run (see
+        Artifact collection reads the returned run's ``history_result`` after the run (see
         ``_collect_run_result``); this channel only logs typed event context and forwards the
         raw event to the external callback.
 
@@ -1251,23 +1258,21 @@ class Comfy_Horde:
                 logger.info("Decoding image from VAE. This may take a while for large images.")
 
     @staticmethod
-    def _collect_run_result(executor: typing.Any) -> PipelineRunResult:
-        """Build the typed run result from the executor's post-run attributes.
+    def _collect_run_result(prompt_run: typing.Any) -> PipelineRunResult:
+        """Build the typed run result from the ``PromptRun`` returned by ComfyUI's ``PromptExecutor.execute()``.
 
-        ComfyUI's ``PromptExecutor`` exposes ``success``, ``status_messages`` and
-        ``history_result`` after ``execute()`` returns; ``history_result`` is absent only
-        when an exception escaped the executor entirely (there is no finally-assignment),
-        which is treated as failure.
+        The run has ``success``, ``status_messages`` and ``history_result``. It is None when an
+        exception escaped the executor, which is treated as failure.
         """
-        history_result = getattr(executor, "history_result", None)
-        success = bool(getattr(executor, "success", False)) and history_result is not None
+        history_result = getattr(prompt_run, "history_result", None)
+        success = bool(getattr(prompt_run, "success", False)) and history_result is not None
 
         entries: list[dict[str, typing.Any]] = []
         if history_result is not None:
             entries = collect_output_entries(history_result.get("outputs", {}))
 
         error_event: ExecutionErrorEvent | None = None
-        for event_label, event_data in getattr(executor, "status_messages", []):
+        for event_label, event_data in getattr(prompt_run, "status_messages", []):
             parsed_event = parse_event(event_label, event_data)
             if isinstance(parsed_event, ExecutionErrorEvent):
                 error_event = parsed_event
@@ -1315,6 +1320,7 @@ class Comfy_Horde:
 
         # Create (or retrieve) our prompt executor
         inference = self._get_executor()
+        prompt_run: typing.Any = None
 
         # This is useful for dumping the entire pipeline to the terminal when
         # developing and debugging new pipelines. A badly structured pipeline
@@ -1394,7 +1400,7 @@ class Comfy_Horde:
                 with logger.catch(reraise=True):
                     # client_id in extra_data addresses ComfyUI's emitted events to this run. Cached
                     # output history no longer depends on it, as pinned by test_comfy_contract_drift.
-                    inference.execute(
+                    prompt_run = inference.execute(
                         pipeline,
                         self.client_id,
                         {"client_id": self.client_id},
@@ -1469,7 +1475,7 @@ class Comfy_Horde:
         duration_ms = (time.time() - start_time) * 1000
         pipeline_duration_histogram.record(duration_ms)
 
-        run_result = self._collect_run_result(inference)
+        run_result = self._collect_run_result(prompt_run)
 
         logger.info(
             "ComfyUI pipeline execution complete",
