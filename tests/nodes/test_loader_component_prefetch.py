@@ -385,6 +385,40 @@ def test_split_component_fresh_load_prefetches_with_the_new_entry_stop_flag(
     assert split_serve_env.recorder.stops == [cached_entry.prefetch_stop]
 
 
+@pytest.mark.parametrize("split_kind", ["text_encoder", "vae"])
+def test_split_component_fresh_load_tags_the_weights_adopted_from_a_mapping(
+    split_serve_env: SimpleNamespace,
+    split_kind: str,
+    tmp_path: Any,
+) -> None:
+    """The mapped weights of a split text encoder or VAE loaded from disk are tagged as file-backed.
+
+    The stock loaders map the file themselves and their quantized layers adopt the mapped tensors, outside any
+    assigning load. A weight copied into private memory by the same load is not tagged.
+    """
+    from safetensors.torch import load_file, save_file
+
+    from hordelib.execution.zero_copy_load import is_file_backed
+
+    serve, _cache_key, _payload, _module, _label = _split_cases(split_serve_env)[split_kind]
+    file_path = tmp_path / "component.safetensors"
+    save_file({"weight": torch.ones(4, 4, dtype=torch.float16)}, str(file_path))
+    adopted = torch.nn.Linear(4, 4, bias=False)
+    copied = torch.nn.Linear(4, 4, bias=False).to(torch.float16)
+    holder = torch.nn.ModuleDict({"adopted": adopted, "copied": copied})
+
+    def stock_loader() -> tuple[Any, ...]:
+        mapped = load_file(str(file_path), device="cpu")
+        adopted.weight = torch.nn.Parameter(mapped["weight"], requires_grad=False)
+        copied.load_state_dict(mapped)
+        return (_FakeClip(holder),) if split_kind == "text_encoder" else (_FakeVae(holder),)
+
+    serve(stock_loader)
+
+    assert is_file_backed(adopted.weight)
+    assert not is_file_backed(copied.weight)
+
+
 def test_split_component_without_a_module_is_served_without_a_prefetch(split_serve_env: SimpleNamespace) -> None:
     """A split component object without a module is served unchanged, and a prefetch does not start."""
     payload = (object(),)

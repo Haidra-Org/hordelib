@@ -20,6 +20,7 @@ import torch
 from hordelib.execution.zero_copy_load import (
     checked_file_mappings,
     is_file_backed,
+    tag_file_backed_weights,
     zero_copy_state_dict_assignment,
 )
 
@@ -29,6 +30,26 @@ _INVALID_STORAGE_MESSAGE = "Attempted to access the data pointer on an invalid p
 def _module() -> torch.nn.Module:
     module = torch.nn.Linear(4, 4, bias=False)
     return module.to(torch.float16)
+
+
+class _SelfAdoptingLayer(torch.nn.Module):
+    """A layer that takes its weight out of the state dict and adopts it itself, as ComfyUI's quantized layers do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight: torch.nn.Parameter | None = None
+
+    def _load_from_state_dict(self, state_dict, prefix, *args) -> None:  # type: ignore[no-untyped-def]
+        self.weight = torch.nn.Parameter(state_dict.pop(f"{prefix}weight"), requires_grad=False)
+
+
+class _MixedModule(torch.nn.Module):
+    """A self-adopting layer beside a plain layer, as in a quantized text encoder."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.adopting = _SelfAdoptingLayer()
+        self.plain = _module()
 
 
 class _FakeStorage:
@@ -212,6 +233,83 @@ def test_a_weight_adopted_from_a_mapping_is_tagged_file_backed(tmp_path: Path) -
     module.weight.data = origin
     assert is_file_backed(module.weight)
     del mapped, origin
+
+
+def test_a_weight_adopted_by_its_layer_is_tagged_when_the_load_copies(tmp_path: Path) -> None:
+    """The mapped weight of a layer that adopts it itself is file-backed, even when the load copies the others.
+
+    A weight of another dtype makes the load copy, so the per-key tagging of an assigning load does not run.
+    """
+    from safetensors.torch import load_file, save_file
+
+    file_path = tmp_path / "mixed.safetensors"
+    save_file(
+        {
+            "adopting.weight": torch.ones(4, 4, dtype=torch.float16),
+            "plain.weight": torch.ones(4, 4, dtype=torch.float32),
+        },
+        str(file_path),
+    )
+    module = _MixedModule()
+
+    with zero_copy_state_dict_assignment():
+        mapped = load_file(str(file_path), device="cpu")
+        module.load_state_dict(mapped)
+
+    assert module.adopting.weight is not None
+    assert module.adopting.weight.data_ptr() == mapped["adopting.weight"].data_ptr()
+    assert module.plain.weight.data_ptr() != mapped["plain.weight"].data_ptr()
+    assert is_file_backed(module.adopting.weight)
+    assert not is_file_backed(module.plain.weight)
+    del mapped
+
+
+def test_weights_are_tagged_by_address_only_under_the_mapping_guard(tmp_path: Path) -> None:
+    """A module's mapped weights are tagged only while the guard that recorded the mapping is active."""
+    from safetensors.torch import load_file, save_file
+
+    file_path = tmp_path / "pair.safetensors"
+    ones = torch.ones(4, 4, dtype=torch.float16)
+    save_file({"walked_inside": ones, "walked_outside": ones.clone()}, str(file_path))
+    inside = _module()
+    outside = _module()
+    private = _module()
+
+    with checked_file_mappings():
+        mapped = load_file(str(file_path), device="cpu")
+        inside.weight = torch.nn.Parameter(mapped["walked_inside"], requires_grad=False)
+        outside.weight = torch.nn.Parameter(mapped["walked_outside"], requires_grad=False)
+        tag_file_backed_weights(inside)
+        tag_file_backed_weights(private)
+    tag_file_backed_weights(outside)
+
+    assert is_file_backed(inside.weight)
+    assert not is_file_backed(private.weight)
+    assert not is_file_backed(outside.weight)
+    del mapped
+
+
+def test_a_tag_survives_the_weight_being_registered_again_over_the_same_data(tmp_path: Path) -> None:
+    """A weight registered again as a new ``Parameter`` over its mapped data is still file-backed.
+
+    ComfyUI's mixed-precision layers register a new ``Parameter`` on every move, so a later pin request is
+    for a different object from the one tagged at the load.
+    """
+    from safetensors.torch import load_file, save_file
+
+    file_path = tmp_path / "tiny.safetensors"
+    save_file({"weight": torch.ones(4, 4, dtype=torch.float16)}, str(file_path))
+    module = _module()
+    with zero_copy_state_dict_assignment():
+        mapped = load_file(str(file_path), device="cpu")
+        module.load_state_dict(mapped)
+    origin_data = module.weight.data
+
+    module.weight = torch.nn.Parameter(origin_data, requires_grad=False)
+    assert is_file_backed(module.weight)
+    module.weight = torch.nn.Parameter(origin_data.clone(), requires_grad=False)
+    assert not is_file_backed(module.weight)
+    del mapped, origin_data
 
 
 def test_a_tag_survives_a_later_adopting_load_of_the_same_tensor(tmp_path: Path) -> None:

@@ -23,11 +23,17 @@ A weight adopted from a mapping is tagged with its data pointer (``is_file_backe
 weight with the CUDA driver as pinned host memory (ComfyUI pins every weight it leaves off the device)
 forces the kernel to make its pages private, which undoes the sharing above at the size of the weight; the
 tag is what lets the pinning hook decline those weights and pin only memory that is already private.
+The copy also adds about half a second per gigabyte to the load that pins the weight.
+
+A weight is tagged by state-dict key when a load assigns it, and by address (``tag_file_backed_weights``)
+when a layer adopts it itself or the load runs outside the assignment scope. A mapped tensor is first tagged
+while the mapping guard is active, because the guard records where each mapping lies.
 """
 
 from __future__ import annotations
 
 import contextlib
+import itertools
 import threading
 from collections.abc import Callable, Generator, Mapping
 from typing import Any
@@ -78,8 +84,25 @@ def _in_mapping_range(pointer: int | None) -> bool:
     return any(base <= pointer < base + length for base, length in _mapping_ranges)
 
 
+def _own_storage(tensor: torch.Tensor) -> Any | None:
+    """Return the storage holding ``tensor``'s bytes, or None when the tensor wraps another tensor's storage.
+
+    A quantized weight is such a wrapper. The wrapper's storage is not backed by an allocation.
+    """
+    try:
+        storage = tensor.untyped_storage()
+        storage.data_ptr()
+    except Exception:
+        return None
+    return storage
+
+
 def mark_file_backed(tensor: torch.Tensor) -> None:
-    """Tag ``tensor`` as a view over a checkpoint file mapping at its current data pointer."""
+    """Tag ``tensor`` as a view over a checkpoint file mapping at its current data pointer.
+
+    The tensor's storage is tagged as well. A device round trip can register a weight again as a new
+    ``Parameter`` over the same storage, and a tag kept only on the old ``Parameter`` would be lost.
+    """
     pointer = _data_pointer(tensor)
     if pointer is None:
         return
@@ -87,16 +110,41 @@ def mark_file_backed(tensor: torch.Tensor) -> None:
         setattr(tensor, _FILE_BACKED_ATTR, pointer)
     except AttributeError:
         pass
+    storage = _own_storage(tensor)
+    if storage is None:
+        return
+    try:
+        setattr(storage, _FILE_BACKED_ATTR, True)
+    except AttributeError:
+        pass
 
 
 def is_file_backed(tensor: torch.Tensor) -> bool:
     """Whether ``tensor``'s data is still the checkpoint file mapping it was adopted from.
 
-    The tag records the data pointer at adoption, so a weight whose data was later replaced by a private
-    copy (a device round trip that copied back) no longer counts, and one restored to its origin counts again.
+    The tensor's tag records the data pointer at adoption, and the storage's tag stays with the mapped bytes.
+    A weight whose data was later replaced by a private copy (a device round trip that copied back) does
+    not match either tag, and one restored to its origin matches again.
     """
     tag = getattr(tensor, _FILE_BACKED_ATTR, None)
-    return tag is not None and tag == _data_pointer(tensor)
+    if tag is not None and tag == _data_pointer(tensor):
+        return True
+    storage = _own_storage(tensor)
+    return storage is not None and getattr(storage, _FILE_BACKED_ATTR, False) is True
+
+
+def tag_file_backed_weights(module: torch.nn.Module) -> None:
+    """Tag each weight of ``module`` whose data lies in a file mapping made under the active mapping guard.
+
+    An assigning ``load_state_dict`` tags each adopted weight by its state-dict key. That tagging does not
+    cover a layer that takes its weight out of the state dict and adopts it itself, which ComfyUI's quantized
+    layers do whether or not the load assigns. It also does not cover a load that runs outside the
+    assignment scope. Those weights are tagged here by address. Outside ``checked_file_mappings`` the
+    address of a mapping is not recorded, so a weight is not tagged.
+    """
+    for weight in itertools.chain(module.parameters(), module.buffers()):
+        if not is_file_backed(weight) and _in_mapping_range(_data_pointer(weight)):
+            mark_file_backed(weight)
 
 
 def _tag_file_backed_destinations(module: torch.nn.Module, state_dict: Mapping[str, Any]) -> None:
@@ -144,6 +192,8 @@ def _assigning_load_state_dict(
     result = _original_load_state_dict(self, state_dict, strict=strict, assign=assign)
     if assign:
         _tag_file_backed_destinations(self, state_dict)
+    # A layer may have adopted its weight itself, whether or not this load assigned.
+    tag_file_backed_weights(self)
     return result
 
 

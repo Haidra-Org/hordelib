@@ -885,7 +885,7 @@ def _serve_split_component(
     """
     cache = process_component_cache()
     if cache is None:
-        return load_from_disk()
+        return _load_split_component_from_disk(load_from_disk, cache_key.kind)
     collector = get_metrics_collector()
 
     entry = cache.get(cache_key)
@@ -904,7 +904,7 @@ def _serve_split_component(
     logger.info("Split component cache miss - loading from disk: identity={}", cache_key.identity)
     _release_single_slot_before_cold_load(cache, cache_key.kind)
 
-    result = load_from_disk()
+    result = _load_split_component_from_disk(load_from_disk, cache_key.kind)
     split_entry = ComponentCacheEntry(
         key=cache_key,
         payload=result,
@@ -915,6 +915,30 @@ def _serve_split_component(
     HordeCheckpointLoader._record_evictions(evicted, cache, collector)
     _prefetch_split_component(result, prefetch_label_name, kind=cache_key.kind, stop=split_entry.prefetch_stop)
     return result
+
+
+def _load_split_component_from_disk(
+    load_from_disk: Callable[[], tuple[Any, ...]],
+    kind: ComponentSlotKind,
+) -> tuple[Any, ...]:
+    """Run a split loader's stock load and tag the weights still backed by the file mapping.
+
+    The stock loader maps the file itself, and a quantized layer adopts the mapped tensor as its weight. The
+    mapping guard records where the mapping lies, so those weights are tagged and ComfyUI does not pin them
+    when a later load leaves them off the device. Pinning would copy every mapped page into private memory
+    during that load. For a mapping that the host could not commit, the guard raises an error with the file's
+    name.
+    """
+    from hordelib.execution.zero_copy_load import checked_file_mappings, tag_file_backed_weights
+
+    with checked_file_mappings():
+        payload = load_from_disk()
+        component = payload[0] if payload else None
+        module_attribute = "cond_stage_model" if kind is ComponentSlotKind.CLIP else "first_stage_model"
+        module = getattr(component, module_attribute, None)
+        if isinstance(module, torch.nn.Module):
+            tag_file_backed_weights(module)
+    return payload
 
 
 def _prefetch_split_component(

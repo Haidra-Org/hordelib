@@ -290,9 +290,16 @@ Two further ComfyUI paths would undo the sharing and are covered by the same mod
 weight it leaves off the device as pinned host memory (`pin_memory`, on by default), and registering a
 copy-on-write file mapping makes the kernel copy each page into private memory: measured on Linux, a
 partially loaded SDXL UNet went from 0 to 4.9 GB anonymous memory in the one process, the size of the weight,
-and stayed that way after the unload. The zero-copy loader tags each weight it adopts from a mapping with its
-data pointer (`is_file_backed`), and the `pin_memory` hijack declines those weights; weights that are already
-private (a dtype-cast copy, a patched weight) are pinned as before. `ModelPatcher.partially_unload` moves
+and stayed that way after the unload. The zero-copy loader tags each weight adopted from a mapping
+(`is_file_backed`), and the `pin_memory` hijack declines those weights. Weights that are already private (a
+dtype-cast copy, a patched weight) are pinned as before. A weight is tagged by state-dict key when a load
+assigns it. ComfyUI's quantized layers take their weight out of the state dict and adopt it themselves, and
+the split `CLIPLoader` and `VAELoader` run ComfyUI's stock load, so those weights are tagged by address
+(`tag_file_backed_weights`) inside the mapping guard, which records where each mapping lies. The tag is kept
+on the weight's storage as well as on the tensor, because a mixed-precision layer registers a new `Parameter`
+over the same storage on every move. On Windows, an untagged 5 GB quantized text encoder left off the device
+beside a resident diffusion model took 2.2 s for its first registration, which copied 4.2 GB of mapped
+pages. Every later job spent 0.5 s registering and releasing it. `ModelPatcher.partially_unload` moves
 modules back to the host one at a time with `Module.to` and then pins each moved weight. ComfyUI's plain op
 classes (`comfy.ops.disable_weight_init` and its `manual_cast` and `fp8_ops` subclasses) inherit torch's
 `Module._apply`, which would copy each weight into fresh private memory, so hordelib gives them an `_apply` that,
