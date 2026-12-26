@@ -1,5 +1,6 @@
 import copy
 import functools
+import importlib.util
 import os
 from dataclasses import dataclass
 from enum import Enum
@@ -16,9 +17,14 @@ from comfy.utils import load_torch_file, repeat_to_batch_size
 from comfy_extras.nodes_compositing import resize_mask
 from folder_paths import get_folder_paths
 
+# The transparent decoder's module imports diffusers, which takes several seconds. Only a transparent-image
+# job needs the decoder, so ``LayeredDiffusionDecode.decode`` imports it at the first decode. These nodes must
+# still fail to load when diffusers is not installed, so that a job that needs them is refused before it samples.
+if importlib.util.find_spec("diffusers") is None:
+    raise ImportError("comfyui_layerdiffuse needs diffusers, which the 'layerdiffuse' extra installs")
+
 from .lib_layerdiffusion.attention_sharing import AttentionSharingPatcher
 from .lib_layerdiffusion.enums import StableDiffusionVersion
-from .lib_layerdiffusion.models import TransparentVAEDecoder
 from .lib_layerdiffusion.utils import (
     load_file_from_url,
     to_lora_patch_dict,
@@ -141,6 +147,8 @@ class LayeredDiffusionDecode:
             file_name = "vae_transparent_decoder.safetensors"
 
         if not self.vae_transparent_decoder.get(sd_version):
+            from .lib_layerdiffusion.models import TransparentVAEDecoder
+
             model_path = load_file_from_url(url=url, model_dir=layer_model_root, file_name=file_name)
             self.vae_transparent_decoder[sd_version] = TransparentVAEDecoder(
                 load_torch_file(model_path),
