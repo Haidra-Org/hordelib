@@ -116,18 +116,20 @@ class OutputCollector(io.TextIOWrapper):
                 and iteration_rate != "?"
                 and (not is_iterations_per_second or float(iteration_rate) < 1.2)
             ):
+                # Logged at debug because the threshold is one fixed rate for every model and size, and a large
+                # model's ordinary step is slower than that rate.
                 self.slow_message_count += 1
                 if self.slow_message_count == 5:
-                    logger.warning("Suppressing further slow job warnings. Please investigate.")
-                    logger.warning(
+                    logger.debug("Suppressing further slow job messages for this run.")
+                    logger.debug(
                         "comfy.slow_job_warnings_suppressed",
                         warning_count=self.slow_message_count,
                     )
                     log_free_ram()
                 else:
                     rate_unit = "iterations per second" if is_iterations_per_second else "*seconds per iterations*"
-                    logger.warning("Job slowdown detected: rate={}, unit={}", iteration_rate, rate_unit)
-                    logger.warning(
+                    logger.debug("Job slowdown detected: rate={}, unit={}", iteration_rate, rate_unit)
+                    logger.debug(
                         "comfy.slow_job_detected",
                         rate=float(iteration_rate),
                         rate_unit=rate_unit,
