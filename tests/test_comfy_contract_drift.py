@@ -711,6 +711,21 @@ class TestProgressLifecyclePins:
         assert len(hook_params) == 1
 
 
+def test_model_management_is_loaded_under_one_name(comfy_bridge: Comfy_Horde) -> None:
+    """ComfyUI's ``model_management`` is loaded once, as ``comfy.model_management``.
+
+    ``comfy/`` is on ``sys.path`` for ComfyUI's flat imports, so a node's bare ``import model_management``
+    runs the module body a second time. The copy has a separate loaded-model list and separate device and
+    pinned-memory state, and hordelib's patches do not apply to it.
+    """
+    import sys
+
+    import comfy.model_management
+
+    assert "model_management" not in sys.modules
+    assert sys.modules["comfy.model_management"] is comfy.model_management
+
+
 class TestMonkeypatchSignaturePins:
     """The comfy signatures hordelib's policy monkeypatches wrap (see comfy_patches.py)."""
 

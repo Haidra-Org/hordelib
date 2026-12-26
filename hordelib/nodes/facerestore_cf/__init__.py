@@ -2,10 +2,10 @@ import math
 import os
 import sys
 
+import comfy.model_management as model_management
 import comfy.utils
 import cv2
 import folder_paths
-import model_management
 import numpy as np
 import torch
 
