@@ -480,6 +480,15 @@ def _force_full_load_would_overflow_vram(models) -> bool:
             reserve_bytes / 2**20,
             free_memory / 2**20,
         )
+    else:
+        # On a platform where the allocator reports this process alone, the free figure is the only
+        # device-wide term in this decision. A forced load is logged with that figure.
+        logger.debug(
+            "Force-full-load fits the free view: required_mb={:.0f}, reserve_mb={:.0f}, free_mb={:.0f}",
+            required / 2**20,
+            reserve_bytes / 2**20,
+            free_memory / 2**20,
+        )
     return overflow
 
 
@@ -854,13 +863,18 @@ def rebase_free_memory_view_clamp(device_free_truth_mb: float, *, measured_at: f
     )
     clamp.truth_bytes = int(device_free_truth_mb * 1024 * 1024)
     clamp.reserved_baseline = reserved_baseline
+    now = _monotonic()
+    latest_checkpoint_at = clamp.checkpoints[-1].at if clamp.checkpoints else None
     logger.debug(
         "Rebased comfy's free-VRAM clamp on the host's grant-time measurement: truth_mb={:.0f}"
-        " baseline_mb={:.0f} reserved_now_mb={:.0f} measured_at_known={}",
+        " baseline_mb={:.0f} reserved_now_mb={:.0f} measured_at_known={}"
+        " measured_age_s={} latest_checkpoint_age_s={}",
         device_free_truth_mb,
         reserved_baseline / 2**20,
         reserved_now / 2**20,
         measured_at is not None,
+        "unknown" if measured_at is None else f"{now - measured_at:.3f}",
+        "none" if latest_checkpoint_at is None else f"{now - latest_checkpoint_at:.3f}",
     )
     return True
 
