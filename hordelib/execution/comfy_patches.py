@@ -612,6 +612,11 @@ class _FreeViewClamp:
     """The spans of this process's own loads and streamed nodes, oldest first.
 
     A host figure measured inside one of them has no checkpoint to count from, so the rebase ignores it."""
+    own_releases: list[_OwnLoadSpan] = dataclasses.field(default_factory=list)
+    """The spans of this process's own releases, oldest first.
+
+    A host figure measured inside one of them may or may not count the freed memory, so the rebase counts it
+    from the lower reservation of the span and does not credit the release."""
 
 
 _active_free_view_clamp: _FreeViewClamp | None = None
@@ -651,6 +656,30 @@ def _own_load_span() -> typing.Iterator[None]:
     if clamp is not None and record_reservation_checkpoint():
         span = _OwnLoadSpan(started_at=clamp.checkpoints[-1].at)
         clamp.own_loads.append(span)
+    try:
+        yield
+    finally:
+        record_reservation_checkpoint()
+        if span is not None:
+            span.ended_at = _monotonic()
+
+
+@contextlib.contextmanager
+def own_release_span() -> typing.Iterator[None]:
+    """Bracket one of this process's own releases with reservation checkpoints and record its span on the clamp.
+
+    The checkpoint before the release dates a host figure measured while the memory was still held, and the
+    rebase credits such a figure with the release. The checkpoint after it dates a figure that already counts
+    the freed memory. A figure measured between the two could be either, and
+    :func:`_reservation_baseline_at` counts it from the lower reservation. The span is closed when the release
+    raises, since memory may already have been freed. With no active clamp only the checkpoint attempts run,
+    and they record nothing.
+    """
+    clamp = _active_free_view_clamp
+    span: _OwnLoadSpan | None = None
+    if clamp is not None and record_reservation_checkpoint():
+        span = _OwnLoadSpan(started_at=clamp.checkpoints[-1].at)
+        clamp.own_releases.append(span)
     try:
         yield
     finally:
@@ -701,11 +730,27 @@ def _reservation_baseline_at(clamp: _FreeViewClamp, measured_at: float, reserved
     checkpoint takes the first one. A measurement within the clock's resolution of a checkpoint could be on
     either side of it, and the lower of the two reservations is taken: the lower baseline gives the lower
     ceiling, so a release in progress at the measurement is not credited and a load in progress is charged.
-    With no checkpoint the reservation now is the baseline.
+    A measurement inside one of this process's release spans (:func:`own_release_span`) takes the lowest
+    reservation of that span for the same reason. The host stamps a figure after it reads it, and the read may
+    have landed on either side of the memory leaving the device. With no checkpoint the reservation now is the
+    baseline.
     """
     if not clamp.checkpoints:
         return reserved_now
     resolution = time.get_clock_info("monotonic").resolution
+    in_release: list[int] = []
+    for span in clamp.own_releases:
+        if measured_at < span.started_at - resolution:
+            continue
+        if span.ended_at is not None and measured_at > span.ended_at + resolution:
+            continue
+        in_release.extend(
+            checkpoint.reserved
+            for checkpoint in clamp.checkpoints
+            if checkpoint.at >= span.started_at and (span.ended_at is None or checkpoint.at <= span.ended_at)
+        )
+        if span.ended_at is None:
+            in_release.append(reserved_now)
     before = [checkpoint for checkpoint in clamp.checkpoints if checkpoint.at < measured_at - resolution]
     near = [checkpoint for checkpoint in clamp.checkpoints if abs(checkpoint.at - measured_at) <= resolution]
     after = [checkpoint for checkpoint in clamp.checkpoints if checkpoint.at > measured_at + resolution]
@@ -714,7 +759,7 @@ def _reservation_baseline_at(clamp: _FreeViewClamp, measured_at: float, reserved
         candidates.append(before[-1].reserved)
     elif not near and after:
         candidates.append(after[0].reserved)
-    return min(candidates)
+    return min([*candidates, *in_release])
 
 
 @contextlib.contextmanager

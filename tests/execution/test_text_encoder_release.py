@@ -285,6 +285,29 @@ def test_encoder_released_through_its_cpu_origins_before_the_stage_acquire(
     ]
 
 
+def test_the_encoder_release_is_recorded_as_a_release_span(card: _Card, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The clamp dates a host figure against the release, so the release reports where it starts and ends."""
+    import contextlib
+
+    events = card.call_log
+
+    @contextlib.contextmanager
+    def recording_span() -> Iterator[None]:
+        events.append("span opened")
+        try:
+            yield
+        finally:
+            events.append("span closed")
+
+    monkeypatch.setattr(comfy_patches, "own_release_span", recording_span)
+    sampling_lease.set_gpu_sampling_lease(_LoggingLease(card.call_log, "sampling"))
+    sampling_lease.set_gpu_stage_lease(_LoggingLease(card.call_log, "stage"))
+
+    _sample_in_prompt(_single_pass_graph(), _SINGLE_PASS_FINISHED)
+
+    assert events.index("span opened") < events.index("encoder unloaded") < events.index("span closed")
+
+
 def test_encoder_released_before_the_single_sampling_acquire(card: _Card) -> None:
     sampling_lease.set_gpu_sampling_lease(_LoggingLease(card.call_log, "sampling"))
 

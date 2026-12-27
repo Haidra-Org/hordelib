@@ -273,12 +273,13 @@ def _release_text_encoders_before_wait(guider: object) -> None:
             for loaded_model in model_management.current_loaded_models
             if id(loaded_model) not in encoder_bytes
         ]
-        unloaded_models = model_management.free_memory(_FULL_UNLOAD_BYTES, device, keep_loaded=kept_models)
-        released_bytes = sum(encoder_bytes.get(id(loaded_model), 0) for loaded_model in unloaded_models)
-        from hordelib.execution.comfy_patches import record_reservation_checkpoint
+        from hordelib.execution import comfy_patches
 
-        # The grant's figure may predate this release; the clamp rebase credits it back from this checkpoint.
-        record_reservation_checkpoint()
+        # The grant's figure may predate this release, and the clamp rebase then credits the release back. A
+        # figure read while the encoder was leaving the device is not credited, so the release reports its span.
+        with comfy_patches.own_release_span():
+            unloaded_models = model_management.free_memory(_FULL_UNLOAD_BYTES, device, keep_loaded=kept_models)
+        released_bytes = sum(encoder_bytes.get(id(loaded_model), 0) for loaded_model in unloaded_models)
         logger.debug(
             "Released text encoder(s) {} ({} MB) to their CPU origins before the sampling lease wait",
             ", ".join(encoder_names),

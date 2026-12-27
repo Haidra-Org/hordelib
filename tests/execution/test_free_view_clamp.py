@@ -301,6 +301,99 @@ def test_rebase_without_a_measurement_time_counts_from_now(seam: _DeviceSeam, cl
         assert _free_memory(seam.device) == 2048 * MB
 
 
+def _own_release(
+    seam: _DeviceSeam,
+    clock: list[float],
+    *,
+    starts_at: float,
+    ends_at: float,
+    reserved_after: int,
+) -> None:
+    """Run one release through the release span that moves the allocator to ``reserved_after`` between two times."""
+    clock.append(starts_at)
+    with comfy_patches.own_release_span():
+        seam.reserved = reserved_after
+        clock.append(ends_at)
+
+
+@pytest.mark.parametrize(
+    ("measured_at", "truth_mb", "expected_mb"),
+    [
+        pytest.param(105.0, 7529, 7529 + 5000, id="read-before-the-release-gains-it"),
+        pytest.param(111.0, 12529, 12529, id="read-during-the-release-does-not-gain-it"),
+        pytest.param(110.0, 12529, 12529, id="read-as-the-release-starts-does-not-gain-it"),
+        pytest.param(112.0, 12529, 12529, id="read-as-the-release-ends-does-not-gain-it"),
+        pytest.param(115.0, 12529, 12529, id="read-after-the-release-already-counts-it"),
+    ],
+)
+def test_release_intersection_cannot_credit_encoder_twice(
+    seam: _DeviceSeam,
+    clock: list[float],
+    measured_at: float,
+    truth_mb: int,
+    expected_mb: int,
+) -> None:
+    """A figure read while the encoder was leaving the device may already count the freed memory.
+
+    Dated by the checkpoint before the release, such a figure gains the encoder a second time and the ceiling
+    passes the card's size. A figure that cannot be placed before the release is counted from the reservation
+    after it.
+    """
+    seam.free_total = 32768 * MB
+    seam.reserved = 5024 * MB
+    with comfy_patches.free_memory_view_clamped(7529):
+        _checkpoint(seam, clock, at=102.0, reserved=5024 * MB)  # after the encoder load
+        _own_release(seam, clock, starts_at=110.0, ends_at=112.0, reserved_after=24 * MB)
+        clock.append(116.0)
+
+        assert comfy_patches.rebase_free_memory_view_clamp(truth_mb, measured_at=measured_at) is True
+        assert _free_memory(seam.device) == expected_mb * MB
+
+
+def test_a_figure_read_during_a_release_still_charges_the_upload_after_it(
+    seam: _DeviceSeam,
+    clock: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stage upload and the sample load rebase on one grant figure, and both count growth from one baseline."""
+    seam.free_total = 32768 * MB
+    seam.reserved = 5024 * MB
+    with comfy_patches.free_memory_view_clamped(7529):
+        _checkpoint(seam, clock, at=102.0, reserved=5024 * MB)
+        _own_release(seam, clock, starts_at=110.0, ends_at=112.0, reserved_after=24 * MB)
+
+        clock.append(116.0)
+        assert comfy_patches.rebase_free_memory_view_clamp(12529, measured_at=111.0) is True
+        _own_load(seam, clock, monkeypatch, starts_at=120.0, ends_at=122.0, reserved_after=9500 * MB)
+        clock.append(123.0)
+        assert comfy_patches.rebase_free_memory_view_clamp(12529, measured_at=111.0) is True
+
+        assert _free_memory(seam.device) == (12529 - (9500 - 24)) * MB
+
+
+def test_a_release_that_raises_still_closes_its_span(seam: _DeviceSeam, clock: list[float]) -> None:
+    """A release that fails part way may have freed memory, so a figure read inside it is still not credited."""
+    seam.free_total = 32768 * MB
+    seam.reserved = 5024 * MB
+    with comfy_patches.free_memory_view_clamped(7529):
+        _checkpoint(seam, clock, at=102.0, reserved=5024 * MB)
+        clock.append(110.0)
+        with pytest.raises(RuntimeError), comfy_patches.own_release_span():
+            seam.reserved = 2024 * MB
+            clock.append(112.0)
+            raise RuntimeError("release failed")
+        clock.append(116.0)
+
+        assert comfy_patches.rebase_free_memory_view_clamp(10529, measured_at=111.0) is True
+        assert _free_memory(seam.device) == 10529 * MB
+
+
+def test_a_release_span_without_an_active_clamp_records_nothing(seam: _DeviceSeam) -> None:
+    with comfy_patches.own_release_span():
+        seam.reserved = 24 * MB
+    assert comfy_patches._active_free_view_clamp is None
+
+
 def _own_load(
     seam: _DeviceSeam,
     clock: list[float],
