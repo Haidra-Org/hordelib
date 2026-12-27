@@ -15,6 +15,7 @@ import hashlib
 import importlib
 import json
 import numbers
+import threading
 import time
 import typing
 from collections.abc import Callable, Sequence
@@ -1613,6 +1614,41 @@ def text_encoder_initial_device_hijack(*args, **kwargs):
     return torch.device("cpu")
 
 
+_checkpoint_construction_scope = threading.local()
+"""Per-thread depth of :func:`leased_checkpoint_construction` scopes in force."""
+
+
+@contextlib.contextmanager
+def leased_checkpoint_construction() -> typing.Iterator[None]:
+    """Build a checkpoint's diffusion model on the CPU for the scope, while a sampling lease is registered.
+
+    A host that registers a sampling lease grants device room at the sample, and prices a model staged before
+    that as a load into system RAM. ComfyUI picks a checkpoint's first device from the free memory it reads,
+    and builds on the GPU when the device reads freer than system RAM. That reading does not include what a
+    sibling process holds or is about to load, so the weights would land on the device before any grant.
+    Inside the scope :func:`_unet_initial_load_device_hijack` returns the CPU, and the sample's own load moves
+    the weights once its grant is held. Without a registered lease the scope changes nothing, since a preload
+    is then the moment the weights reach the device.
+    """
+    from hordelib.execution import sampling_lease
+
+    if sampling_lease._sampling_lease is None:
+        yield
+        return
+    _checkpoint_construction_scope.depth = getattr(_checkpoint_construction_scope, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _checkpoint_construction_scope.depth -= 1
+
+
+def _unet_initial_load_device_hijack(parameters, dtype):
+    """Return the CPU inside :func:`leased_checkpoint_construction`, and ComfyUI's choice of device elsewhere."""
+    if getattr(_checkpoint_construction_scope, "depth", 0) > 0:
+        return torch.device("cpu")
+    return _originals["unet_initial_load_device"](parameters, dtype)
+
+
 def _ksampler_hijack(sampler_name, extra_options=None, *args, **kwargs):
     """Bound the one solver that decides its own iteration count, and apply any per-run solver options.
 
@@ -1729,6 +1765,12 @@ def _build_monkeypatch_registry() -> dict[str, _MonkeyPatchBinding]:
             "text_encoder_initial_device",
             text_encoder_initial_device_hijack,
             _originals.get("text_encoder_initial_device"),
+        ),
+        "unet_initial_load_device": _MonkeyPatchBinding(
+            model_management,
+            "unet_inital_load_device",
+            _unet_initial_load_device_hijack,
+            _originals.get("unet_initial_load_device"),
         ),
         "load_embed": _MonkeyPatchBinding(
             comfy.sd1_clip,

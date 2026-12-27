@@ -376,6 +376,12 @@ all policy injections with no native hook:
 - `comfy.utils.set_attr_param`: register a quantized backup that is the recorded CPU origin as that `Parameter`
   object, since ComfyUI's wrap of a quantized tensor copies it (see the section above).
 - `text_encoder_initial_device`: load text encoders on CPU first.
+- `unet_inital_load_device`: while a sampling lease is registered, a checkpoint read from disk builds its
+  diffusion model on the CPU (`comfy_patches.leased_checkpoint_construction`, entered around
+  `load_checkpoint_guess_config` in `HordeCheckpointLoader`). ComfyUI builds on the GPU when the device reads
+  freer than system RAM, on a reading that does not include sibling processes. A host with a lease grants
+  device room at the sample and prices an earlier load as system RAM, so the weights move inside the granted
+  sample. Without a lease ComfyUI's choice stands. The split diffusion loader is not covered.
 - `CLIPLoader.load_clip` and `VAELoader.load_vae`: serve the split-files loaders through the component
   cache (see Checkpoint RAM cache above).
 - `comfy.lora.calculate_weight`: repair malformed "diff" patch tuples.

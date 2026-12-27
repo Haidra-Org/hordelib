@@ -441,6 +441,96 @@ def test_checkpoint_preload_then_run_maps_the_file_once(monkeypatch: pytest.Monk
     assert served is preloaded
 
 
+def _record_initial_devices(monkeypatch: pytest.MonkeyPatch) -> list[torch.device]:
+    """Make the stubbed checkpoint construction ask for its initial device as ComfyUI's does, and record each answer.
+
+    ComfyUI's own choice is stood in by one that picks the GPU, as it does when the device reads freer than
+    system RAM.
+    """
+    comfy_patches = importlib.import_module("hordelib.execution.comfy_patches")
+    monkeypatch.setitem(
+        comfy_patches._originals,
+        "unet_initial_load_device",
+        lambda parameters, dtype: torch.device("cuda", 0),
+    )
+    chosen: list[torch.device] = []
+
+    def load_checkpoint_guess_config(ckpt_path: str, **kwargs: Any) -> tuple[Any, ...]:
+        chosen.append(comfy_patches._unet_initial_load_device_hijack(1, torch.float16))
+        text_encoder = SimpleNamespace() if kwargs["output_clip"] else None
+        vae = SimpleNamespace() if kwargs["output_vae"] else None
+        return (_FakeDiffusionPatcher(), text_encoder, vae, None)
+
+    monkeypatch.setattr(node_model_loader.comfy.sd, "load_checkpoint_guess_config", load_checkpoint_guess_config)
+    return chosen
+
+
+def _sdxl_checkpoint_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    meta_consts = importlib.import_module("horde_model_reference.meta_consts")
+    return _preload_env(
+        monkeypatch,
+        horde_model_name=_SDXL_MODEL,
+        baseline=meta_consts.KNOWN_IMAGE_GENERATION_BASELINE.stable_diffusion_xl,
+        main_file=_SDXL_FILE,
+        file_type=None,
+    )
+
+
+@pytest.mark.parametrize("entry", ["preload", "run"])
+def test_leased_monolithic_cache_miss_forces_cpu_initial_device(monkeypatch: pytest.MonkeyPatch, entry: str) -> None:
+    """Under a sampling lease, a checkpoint read from disk builds its diffusion model on the CPU.
+
+    The host prices a staged model as a load into system RAM and grants device room at the sample. A model
+    built straight on the device takes that room before any grant, beside whatever a sibling is sampling.
+    """
+    sampling_lease = importlib.import_module("hordelib.execution.sampling_lease")
+    env = _sdxl_checkpoint_env(monkeypatch)
+    chosen = _record_initial_devices(monkeypatch)
+    monkeypatch.setattr(sampling_lease, "_sampling_lease", object())
+
+    if entry == "preload":
+        _preload(_SDXL_MODEL, diffusion_model_only=False)
+    else:
+        _run_main_model_load(env.context)
+
+    assert chosen == [torch.device("cpu")]
+
+
+def test_unleased_monolithic_cache_miss_keeps_comfys_initial_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a sampling lease the preload is the moment the weights reach the device, so ComfyUI still chooses."""
+    sampling_lease = importlib.import_module("hordelib.execution.sampling_lease")
+    _sdxl_checkpoint_env(monkeypatch)
+    chosen = _record_initial_devices(monkeypatch)
+    monkeypatch.setattr(sampling_lease, "_sampling_lease", None)
+
+    _preload(_SDXL_MODEL, diffusion_model_only=False)
+
+    assert chosen == [torch.device("cuda", 0)]
+
+
+def test_host_placement_ends_with_the_construction(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The placement covers the construction alone, nested or failed, and ComfyUI chooses again after it."""
+    comfy_patches = importlib.import_module("hordelib.execution.comfy_patches")
+    sampling_lease = importlib.import_module("hordelib.execution.sampling_lease")
+    monkeypatch.setitem(
+        comfy_patches._originals,
+        "unet_initial_load_device",
+        lambda parameters, dtype: torch.device("cuda", 0),
+    )
+    monkeypatch.setattr(sampling_lease, "_sampling_lease", object())
+    choose = comfy_patches._unet_initial_load_device_hijack
+
+    with comfy_patches.leased_checkpoint_construction():
+        with comfy_patches.leased_checkpoint_construction():
+            assert choose(1, torch.float16) == torch.device("cpu")
+        assert choose(1, torch.float16) == torch.device("cpu"), "the outer construction is still running"
+    assert choose(1, torch.float16) == torch.device("cuda", 0)
+
+    with pytest.raises(RuntimeError), comfy_patches.leased_checkpoint_construction():
+        raise RuntimeError("construction failed")
+    assert choose(1, torch.float16) == torch.device("cuda", 0)
+
+
 class _PrefetchRecorder:
     """Records each ``prefetch_module_weights_async`` call as ``(module, label, stop)``."""
 

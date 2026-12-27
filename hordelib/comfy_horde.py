@@ -493,6 +493,12 @@ def do_comfy_import(
             "text_encoder_initial_device",
             comfy_patches.text_encoder_initial_device_hijack,
         )
+        comfy_patches.capture_and_patch(
+            "unet_initial_load_device",
+            comfy.model_management,
+            "unet_inital_load_device",
+            comfy_patches._unet_initial_load_device_hijack,
+        )
 
         from comfy.utils import load_torch_file as _comfy_load_torch_file
         from comfy_extras.chainner_models import model_loading as _comfy_model_loading

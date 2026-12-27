@@ -859,6 +859,19 @@ class TestMonkeypatchSignaturePins:
 
         assert _originals.get("text_encoder_initial_device") is not None
 
+    def test_unet_initial_load_device_patched(self, init_horde: None) -> None:
+        """hordelib answers for ComfyUI's initial diffusion device, and ComfyUI's loader still asks the module."""
+        import comfy.model_management
+        import comfy.sd
+
+        from hordelib.execution.comfy_patches import _originals, _unet_initial_load_device_hijack
+
+        original = _originals.get("unet_initial_load_device")
+        assert original is not None, "unet_inital_load_device monkeypatch was never installed"
+        assert list(inspect.signature(original).parameters) == ["parameters", "dtype"]
+        assert comfy.model_management.unet_inital_load_device is _unet_initial_load_device_hijack
+        assert "model_management.unet_inital_load_device(" in inspect.getsource(comfy.sd)
+
     def test_embedding_compatibility_guards_patched(self, init_horde: None) -> None:
         from hordelib.execution.comfy_patches import _originals
 

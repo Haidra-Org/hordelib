@@ -334,11 +334,12 @@ class HordeCheckpointLoader:
         resolved_ckpt_name = self._resolve_monolithic_ckpt_name(horde_model_name, ckpt_name)
         ckpt_path = self._resolve_ckpt_path(resolved_ckpt_name)
 
+        from hordelib.execution.comfy_patches import leased_checkpoint_construction
         from hordelib.execution.zero_copy_load import checked_file_mappings, zero_copy_state_dict_assignment
 
         with torch.no_grad(), zero_copy_state_dict_assignment(), checked_file_mappings():
             load_start_time = time.time()
-            with logfire.span("model.load_checkpoint_guess_config"):
+            with logfire.span("model.load_checkpoint_guess_config"), leased_checkpoint_construction():
                 result = comfy.sd.load_checkpoint_guess_config(
                     ckpt_path,
                     output_model=output_model,
