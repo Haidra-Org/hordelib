@@ -442,10 +442,10 @@ def test_checkpoint_preload_then_run_maps_the_file_once(monkeypatch: pytest.Monk
 
 
 def _record_initial_devices(monkeypatch: pytest.MonkeyPatch) -> list[torch.device]:
-    """Make the stubbed checkpoint construction ask for its initial device as ComfyUI's does, and record each answer.
+    """Record the initial device returned by the patched function for each stubbed checkpoint load.
 
-    ComfyUI's own choice is stood in by one that picks the GPU, as it does when the device reads freer than
-    system RAM.
+    The loader stub calls the device function during construction, as ComfyUI does. The stub for the
+    original function returns the GPU to simulate a system with more free VRAM than free system RAM.
     """
     comfy_patches = importlib.import_module("hordelib.execution.comfy_patches")
     monkeypatch.setitem(
@@ -478,10 +478,10 @@ def _sdxl_checkpoint_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 @pytest.mark.parametrize("entry", ["preload", "run"])
 def test_leased_monolithic_cache_miss_forces_cpu_initial_device(monkeypatch: pytest.MonkeyPatch, entry: str) -> None:
-    """Under a sampling lease, a checkpoint read from disk builds its diffusion model on the CPU.
+    """With a registered sampling lease, the loader builds the diffusion model on the CPU for disk loads.
 
-    The host prices a staged model as a load into system RAM and grants device room at the sample. A model
-    built straight on the device takes that room before any grant, beside whatever a sibling is sampling.
+    The host budgets system RAM for the initial load and grants GPU memory for sampling. Building directly
+    on the GPU would use memory before the grant while another process may still be sampling.
     """
     sampling_lease = importlib.import_module("hordelib.execution.sampling_lease")
     env = _sdxl_checkpoint_env(monkeypatch)
@@ -497,7 +497,7 @@ def test_leased_monolithic_cache_miss_forces_cpu_initial_device(monkeypatch: pyt
 
 
 def test_unleased_monolithic_cache_miss_keeps_comfys_initial_device(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without a sampling lease the preload is the moment the weights reach the device, so ComfyUI still chooses."""
+    """Without a sampling lease, the preload uses ComfyUI's choice of device for the weight transfer."""
     sampling_lease = importlib.import_module("hordelib.execution.sampling_lease")
     _sdxl_checkpoint_env(monkeypatch)
     chosen = _record_initial_devices(monkeypatch)
@@ -509,7 +509,7 @@ def test_unleased_monolithic_cache_miss_keeps_comfys_initial_device(monkeypatch:
 
 
 def test_host_placement_ends_with_the_construction(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The placement covers the construction alone, nested or failed, and ComfyUI chooses again after it."""
+    """ComfyUI's device selection resumes after the outermost construction scope ends, even on failure."""
     comfy_patches = importlib.import_module("hordelib.execution.comfy_patches")
     sampling_lease = importlib.import_module("hordelib.execution.sampling_lease")
     monkeypatch.setitem(

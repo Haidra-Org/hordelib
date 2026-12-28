@@ -309,7 +309,7 @@ def _own_release(
     ends_at: float,
     reserved_after: int,
 ) -> None:
-    """Run one release through the release span that moves the allocator to ``reserved_after`` between two times."""
+    """Set the allocator reservation to ``reserved_after`` within a release span from ``starts_at`` to ``ends_at``."""
     clock.append(starts_at)
     with comfy_patches.own_release_span():
         seam.reserved = reserved_after
@@ -333,11 +333,11 @@ def test_release_intersection_cannot_credit_encoder_twice(
     truth_mb: int,
     expected_mb: int,
 ) -> None:
-    """A figure read while the encoder was leaving the device may already count the freed memory.
+    """The clamp adds the freed encoder memory only for readings that clearly predate the release.
 
-    Dated by the checkpoint before the release, such a figure gains the encoder a second time and the ceiling
-    passes the card's size. A figure that cannot be placed before the release is counted from the reservation
-    after it.
+    A reading during the release may already include the freed memory. Using the earlier checkpoint could
+    count that memory twice and raise the ceiling above the card's capacity. For readings from the start
+    of the release onward, the clamp uses the reservation after the release.
     """
     seam.free_total = 32768 * MB
     seam.reserved = 5024 * MB
@@ -355,7 +355,7 @@ def test_a_figure_read_during_a_release_still_charges_the_upload_after_it(
     clock: list[float],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The stage upload and the sample load rebase on one grant figure, and both count growth from one baseline."""
+    """The upload and the sampling load use the same grant reading and baseline to measure reservation growth."""
     seam.free_total = 32768 * MB
     seam.reserved = 5024 * MB
     with comfy_patches.free_memory_view_clamped(7529):
@@ -372,7 +372,7 @@ def test_a_figure_read_during_a_release_still_charges_the_upload_after_it(
 
 
 def test_a_release_that_raises_still_closes_its_span(seam: _DeviceSeam, clock: list[float]) -> None:
-    """A release that fails part way may have freed memory, so a figure read inside it is still not credited."""
+    """A failed release may have freed memory, so the clamp does not add that memory to a concurrent reading."""
     seam.free_total = 32768 * MB
     seam.reserved = 5024 * MB
     with comfy_patches.free_memory_view_clamped(7529):

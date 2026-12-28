@@ -860,7 +860,7 @@ class TestMonkeypatchSignaturePins:
         assert _originals.get("text_encoder_initial_device") is not None
 
     def test_unet_initial_load_device_patched(self, init_horde: None) -> None:
-        """hordelib answers for ComfyUI's initial diffusion device, and ComfyUI's loader still asks the module."""
+        """hordelib patches ``unet_inital_load_device``, which ``comfy.sd`` calls through ``model_management``."""
         import comfy.model_management
         import comfy.sd
 

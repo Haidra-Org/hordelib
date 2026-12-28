@@ -482,8 +482,8 @@ def _force_full_load_would_overflow_vram(models) -> bool:
             free_memory / 2**20,
         )
     else:
-        # On a platform where the allocator reports this process alone, the free figure is the only
-        # device-wide term in this decision. A forced load is logged with that figure.
+        # Log the free memory used in the fit check. When the allocator reports only this process's usage,
+        # free memory is the only device-wide input to the check.
         logger.debug(
             "Force-full-load fits the free view: required_mb={:.0f}, reserve_mb={:.0f}, free_mb={:.0f}",
             required / 2**20,
@@ -616,8 +616,8 @@ class _FreeViewClamp:
     own_releases: list[_OwnLoadSpan] = dataclasses.field(default_factory=list)
     """The spans of this process's own releases, oldest first.
 
-    A host figure measured inside one of them may or may not count the freed memory, so the rebase counts it
-    from the lower reservation of the span and does not credit the release."""
+    A host reading during a release may already include the freed memory. The rebase uses the lowest
+    reservation in the span so it does not add that memory again."""
 
 
 _active_free_view_clamp: _FreeViewClamp | None = None
@@ -667,14 +667,14 @@ def _own_load_span() -> typing.Iterator[None]:
 
 @contextlib.contextmanager
 def own_release_span() -> typing.Iterator[None]:
-    """Bracket one of this process's own releases with reservation checkpoints and record its span on the clamp.
+    """Record a release span on the active clamp with reservation checkpoints before and after the release.
 
-    The checkpoint before the release dates a host figure measured while the memory was still held, and the
-    rebase credits such a figure with the release. The checkpoint after it dates a figure that already counts
-    the freed memory. A figure measured between the two could be either, and
-    :func:`_reservation_baseline_at` counts it from the lower reservation. The span is closed when the release
-    raises, since memory may already have been freed. With no active clamp only the checkpoint attempts run,
-    and they record nothing.
+    For a host reading before the release, the rebase adds the freed memory. A reading after the release
+    already includes it. For a reading between the checkpoints, :func:`_reservation_baseline_at` uses the
+    lower reservation because the reading may already include the freed memory.
+
+    The context manager closes the span even on error because the release may already have freed memory.
+    Without an active clamp, the final checkpoint call still runs but does not record a checkpoint.
     """
     clamp = _active_free_view_clamp
     span: _OwnLoadSpan | None = None
@@ -731,10 +731,10 @@ def _reservation_baseline_at(clamp: _FreeViewClamp, measured_at: float, reserved
     checkpoint takes the first one. A measurement within the clock's resolution of a checkpoint could be on
     either side of it, and the lower of the two reservations is taken: the lower baseline gives the lower
     ceiling, so a release in progress at the measurement is not credited and a load in progress is charged.
-    A measurement inside one of this process's release spans (:func:`own_release_span`) takes the lowest
-    reservation of that span for the same reason. The host stamps a figure after it reads it, and the read may
-    have landed on either side of the memory leaving the device. With no checkpoint the reservation now is the
-    baseline.
+    If the timestamp falls within a release span (:func:`own_release_span`), the clamp also compares the
+    lowest reservation in the span with the other candidate baselines. The host records the timestamp after
+    reading free memory, so the read can occur before or after the allocator frees the memory. Without
+    checkpoints, the clamp uses the current reservation.
     """
     if not clamp.checkpoints:
         return reserved_now
@@ -1615,20 +1615,20 @@ def text_encoder_initial_device_hijack(*args, **kwargs):
 
 
 _checkpoint_construction_scope = threading.local()
-"""Per-thread depth of :func:`leased_checkpoint_construction` scopes in force."""
+"""Nesting depth of active :func:`leased_checkpoint_construction` scopes on each thread."""
 
 
 @contextlib.contextmanager
 def leased_checkpoint_construction() -> typing.Iterator[None]:
-    """Build a checkpoint's diffusion model on the CPU for the scope, while a sampling lease is registered.
+    """Build a checkpoint's diffusion model on the CPU when a sampling lease is registered.
 
-    A host that registers a sampling lease grants device room at the sample, and prices a model staged before
-    that as a load into system RAM. ComfyUI picks a checkpoint's first device from the free memory it reads,
-    and builds on the GPU when the device reads freer than system RAM. That reading does not include what a
-    sibling process holds or is about to load, so the weights would land on the device before any grant.
-    Inside the scope :func:`_unet_initial_load_device_hijack` returns the CPU, and the sample's own load moves
-    the weights once its grant is held. Without a registered lease the scope changes nothing, since a preload
-    is then the moment the weights reach the device.
+    The host budgets system RAM for the initial load and grants GPU memory for sampling. ComfyUI can build
+    the model on the GPU when reported free VRAM exceeds free system RAM. That reading does not account for
+    the current and pending allocations of sibling processes.
+
+    Within this scope, :func:`_unet_initial_load_device_hijack` returns the CPU so the sampling load moves
+    the weights to the GPU only after the grant. Without a registered lease, the scope does not change
+    device selection because the preload transfers the weights to the device.
     """
     from hordelib.execution import sampling_lease
 

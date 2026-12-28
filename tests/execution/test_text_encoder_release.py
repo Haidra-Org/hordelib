@@ -286,7 +286,7 @@ def test_encoder_released_through_its_cpu_origins_before_the_stage_acquire(
 
 
 def test_the_encoder_release_is_recorded_as_a_release_span(card: _Card, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The clamp dates a host figure against the release, so the release reports where it starts and ends."""
+    """The span brackets the encoder unload so the clamp can compare the host timestamp with both boundaries."""
     import contextlib
 
     events = card.call_log

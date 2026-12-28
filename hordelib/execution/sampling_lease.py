@@ -275,8 +275,8 @@ def _release_text_encoders_before_wait(guider: object) -> None:
         ]
         from hordelib.execution import comfy_patches
 
-        # The grant's figure may predate this release, and the clamp rebase then credits the release back. A
-        # figure read while the encoder was leaving the device is not credited, so the release reports its span.
+        # Record the release span so the clamp adds the freed memory only if the grant's reading predates
+        # the release. A reading during the release may already include that memory.
         with comfy_patches.own_release_span():
             unloaded_models = model_management.free_memory(_FULL_UNLOAD_BYTES, device, keep_loaded=kept_models)
         released_bytes = sum(encoder_bytes.get(id(loaded_model), 0) for loaded_model in unloaded_models)
