@@ -358,7 +358,13 @@ all policy injections with no native hook:
   inference-reserve floor) up front, evicting a co-resident diffusion model (a multi-second
   PCIe round-trip each way, every job) to host a few hundred MB of autoencoder, when a genuine
   shortfall would only mean a tiled decode. Eviction remains possible when free VRAM cannot
-  host even the support weights themselves.
+  host even the support weights themselves. After every load, `_place_object_patch_modules` moves
+  the module object patches of a fully loaded patcher to its load device. A node such as the
+  transparent-image attention sharing builds replacement modules on the CPU for each job
+  (`ModelPatcher.add_object_patch`), and ComfyUI moves them only inside `ModelPatcher.load`. When the
+  model's weights are already whole on the device, `partially_load` installs the patches and returns
+  before `load`, and the sample would fail on mixed devices. Partial loads, dynamic patchers and CPU
+  load devices are left to ComfyUI.
 - `ModelPatcher.unpatch_model`: restore the recorded CPU tensors instead of copying weights back from the
   device (see the section above). An unpatch inside `torch.inference_mode` (a failed mid-sample load
   detaching the patcher) first clones, under that mode, each backed-up normal tensor subclass that is not a

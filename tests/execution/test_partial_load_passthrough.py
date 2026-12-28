@@ -333,3 +333,141 @@ def test_the_resident_models_line_is_silent_without_another_resident(
     comfy_patches._load_models_gpu_hijack([_encoder_patcher(loaded_bytes=0)], memory_required=0)
 
     assert _resident_line_count(info_lines) == 0
+
+
+class _RecordingLinear(torch.nn.Linear):
+    """A CPU linear layer that records each move it is asked to make and then reports the target device."""
+
+    def __init__(self) -> None:
+        super().__init__(2, 2)
+        self.moves: list[dict[str, Any]] = []
+        self.reported_device = torch.device("cpu")
+
+    def to(self, *args: Any, **kwargs: Any) -> _RecordingLinear:
+        self.moves.append(kwargs)
+        self.reported_device = kwargs["device"]
+        return self
+
+    def parameters(self, recurse: bool = True) -> Iterator[Any]:
+        return iter([_OnDevice(self.reported_device)])
+
+
+@dataclass
+class _OnDevice:
+    """A stand-in tensor that only reports its device."""
+
+    device: torch.device
+
+
+class _ResidentModel:
+    """A stand-in for a patcher's model with ComfyUI's loaded-weight and low-VRAM figures."""
+
+    def __init__(self, *, loaded_bytes: int, lowvram: bool) -> None:
+        self.model_loaded_weight_memory = loaded_bytes
+        self.model_lowvram = lowvram
+
+
+class _ObjectPatchedPatcher:
+    """A stand-in ModelPatcher with object patches and the placement facts the hijack reads."""
+
+    def __init__(
+        self,
+        patch: object,
+        *,
+        load_device: str = "cuda:0",
+        loaded_device: str = "cuda:0",
+        loaded_bytes: int = 1600 * MB,
+        lowvram: bool = False,
+        dynamic: bool = False,
+    ) -> None:
+        self.model = _ResidentModel(loaded_bytes=loaded_bytes, lowvram=lowvram)
+        self.object_patches = {"diffusion_model.block.attn1": patch}
+        self.load_device = torch.device(load_device)
+        self._loaded_device = torch.device(loaded_device)
+        self._dynamic = dynamic
+
+    def is_dynamic(self) -> bool:
+        return self._dynamic
+
+    def current_loaded_device(self) -> torch.device:
+        return self._loaded_device
+
+    def model_size(self) -> int:
+        return 1600 * MB
+
+    def loaded_size(self) -> int:
+        return self.model.model_loaded_weight_memory
+
+    def is_clone(self, other: Any) -> bool:
+        return other.model is self.model
+
+
+@pytest.fixture
+def no_op_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A ``load_models_gpu`` that moves nothing, as ComfyUI's is for a model already whole on the device."""
+    monkeypatch.setitem(comfy_patches._originals, "load_models_gpu", lambda models, **kwargs: None)
+    monkeypatch.setattr(comfy_patches, "_do_not_force_load_model_in_patcher", lambda patcher: False)
+    monkeypatch.setattr(comfy_patches, "_small_support_models_only", lambda models: False)
+    monkeypatch.setattr(comfy_patches, "_force_full_load_would_overflow_vram", lambda models: False)
+
+
+@pytest.mark.usefixtures("no_op_load")
+def test_a_module_object_patch_follows_a_model_already_whole_on_the_device() -> None:
+    """A module patched into a resident model is moved to the device once, with its dtype left alone."""
+    unit = _RecordingLinear()
+    patcher = _ObjectPatchedPatcher(unit)
+
+    comfy_patches._load_models_gpu_hijack([patcher], memory_required=0)
+    comfy_patches._load_models_gpu_hijack([patcher], memory_required=0)
+
+    assert unit.moves == [{"device": torch.device("cuda:0")}]
+
+
+@pytest.mark.usefixtures("no_op_load")
+@pytest.mark.parametrize(
+    "placement",
+    [
+        pytest.param({"lowvram": True}, id="partial-load"),
+        pytest.param({"dynamic": True}, id="dynamic-patcher"),
+        pytest.param({"load_device": "cpu", "loaded_device": "cpu"}, id="cpu-load-device"),
+        pytest.param({"loaded_device": "cpu"}, id="model-not-on-its-load-device"),
+        pytest.param({"loaded_bytes": 0}, id="nothing-loaded"),
+    ],
+)
+def test_a_module_object_patch_is_left_where_comfy_places_modules_itself(placement: dict[str, Any]) -> None:
+    unit = _RecordingLinear()
+
+    comfy_patches._load_models_gpu_hijack([_ObjectPatchedPatcher(unit, **placement)], memory_required=0)
+
+    assert unit.moves == []
+
+
+@pytest.mark.usefixtures("no_op_load")
+def test_an_object_patch_that_is_not_a_module_is_ignored() -> None:
+    comfy_patches._load_models_gpu_hijack([_ObjectPatchedPatcher(lambda x: x)], memory_required=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_a_module_patched_into_a_resident_model_is_on_the_device_after_the_load(init_horde: None) -> None:
+    """A clone of a model already whole on the device gets its CPU-built object patch moved by the load."""
+    import comfy.model_management as model_management
+    import comfy.ops
+    from comfy.model_patcher import ModelPatcher
+
+    device = model_management.get_torch_device()
+    model = torch.nn.Sequential(comfy.ops.disable_weight_init.Linear(8, 8), comfy.ops.disable_weight_init.Linear(8, 8))
+    resident = ModelPatcher(model, load_device=device, offload_device=torch.device("cpu"))
+    try:
+        model_management.load_models_gpu([resident])
+        assert model[0].weight.device == device
+
+        patched = resident.clone()
+        replacement = torch.nn.Linear(8, 8)
+        patched.add_object_patch("1", replacement)
+        model_management.load_models_gpu([patched])
+
+        assert model[1] is replacement
+        assert replacement.weight.device == device
+        model(torch.zeros(1, 8, device=device))
+    finally:
+        model_management.unload_all_models()
