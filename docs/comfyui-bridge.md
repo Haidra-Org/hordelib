@@ -472,22 +472,22 @@ The swap is a plain local capture/restore (like the support-model free cap above
 the monkeypatch registry and cannot double-restore against it. With no figure supplied, or on a non-CUDA
 device, nothing is interposed.
 
-A sampling or stage grant that carries a fresher host figure rebases the clamp
-(`comfy_patches.rebase_free_memory_view_clamp`, called from the sampling lease hook). The baseline the
-growth is counted from is the allocator's reservation when the host measured, not when the rebase runs.
-The process keeps reservation checkpoints on the active clamp, taken at the run start, before and after
-every `load_models_gpu` and before and after the text encoder release that precedes the lease wait
+When a grant for sampling or model upload includes a newer host reading, the sampling lease hook
+rebases the clamp (`comfy_patches.rebase_free_memory_view_clamp`). The clamp measures growth from the
+allocator's reservation at the time of the reading. The process records a reservation checkpoint on
+the active clamp at the start of the run. It also records checkpoints before and after each call to
+`load_models_gpu` and before and after the text encoder release that precedes the lease wait
 (`comfy_patches.record_reservation_checkpoint`, `comfy_patches.own_release_span`).
-The rebase for a grant whose lease reports the measurement time
-(`sampling_lease.ClearanceFigureTimeLease`) takes the latest checkpoint at or before that time. A grant
-written before the job's encoder release and consumed after it then credits the release: the figure
-counted the encoder as used and the card has that room now, so the staged upload sizes itself on the
-true room instead of a figure short by the encoder. A measurement within the clock's resolution of a
-checkpoint takes the lower of the two reservations, the safe side in both directions. For a reading
+If the lease reports the measurement time (`sampling_lease.ClearanceFigureTimeLease`), the clamp uses
+the latest checkpoint at or before that time. If the host issues a grant before the encoder release,
+the reading still counts the encoder memory as used. When the process applies that grant after the
+release, the clamp adds the freed memory back so the staged upload is sized on the room the card has.
+Within the clock's resolution of a checkpoint, the measurement could fall on either side of it.
+The clamp uses the lower of the two reservations to avoid overstating free VRAM. For a reading
 timestamped during the encoder release, the clamp uses the reservation after the release. The host
 records the timestamp after reading free memory, so the reading may already include the freed memory.
-Counting it twice could raise the ceiling above the card's capacity. A lease without
-the time, or a figure with none, rebases from the reservation at the rebase.
+Counting it twice could raise the ceiling above the card's capacity. If the lease does not report
+measurement times or the reading lacks a timestamp, the clamp uses the reservation at rebase time.
 
 A figure measured inside one of the process's own loads is ignored and the clamp in force is kept. A host
 reading taken mid-upload already excludes the part of the load that had landed, and the only checkpoint

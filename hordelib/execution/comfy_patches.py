@@ -725,12 +725,12 @@ def _measured_during_own_load(clamp: _FreeViewClamp, measured_at: float) -> bool
 
 
 def _reservation_baseline_at(clamp: _FreeViewClamp, measured_at: float, reserved_now: int) -> int:
-    """Return the reservation to count growth from for a host figure measured at ``measured_at``.
+    """Return the baseline for allocator growth since the host reading at ``measured_at``.
 
-    The allocator held the latest checkpoint at or before the measurement. A measurement older than every
-    checkpoint takes the first one. A measurement within the clock's resolution of a checkpoint could be on
-    either side of it, and the lower of the two reservations is taken: the lower baseline gives the lower
-    ceiling, so a release in progress at the measurement is not credited and a load in progress is charged.
+    The clamp uses the reservation at the latest checkpoint at or before the measurement. If the measurement
+    predates all checkpoints, the clamp uses the first one. A measurement within the clock's resolution of a
+    checkpoint could fall on either side of it. The clamp uses the lower reservation to set a lower ceiling,
+    so it charges a load in progress at measurement time and does not credit a release in progress.
     If the timestamp falls within a release span (:func:`own_release_span`), the clamp also compares the
     lowest reservation in the span with the other candidate baselines. The host records the timestamp after
     reading free memory, so the read can occur before or after the allocator frees the memory. Without
