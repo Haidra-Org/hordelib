@@ -548,6 +548,91 @@ class _FakeClock:
         return self.now
 
 
+class _PeekLease(_FakeLease):
+    """A lease whose standing figure's measurement time can be read before the acquire."""
+
+    def __init__(self, measured_at: list[float | None]) -> None:
+        super().__init__()
+        self._measured_at = measured_at
+        self.peeks = 0
+
+    def peek_cleared_device_free_measured_at(self) -> float | None:
+        index = min(self.peeks, len(self._measured_at) - 1)
+        self.peeks += 1
+        return self._measured_at[index]
+
+
+@pytest.fixture
+def stepped_clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
+    """A clock at 1000.0 that each ``sleep`` of the lease module advances by the slept time."""
+    clock = _FakeClock()
+    clock.sleeps = 0  # type: ignore[attr-defined]
+
+    def sleep(seconds: float) -> None:
+        clock.now += seconds
+        clock.sleeps += 1  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(sampling_lease, "monotonic", clock)
+    monkeypatch.setattr(sampling_lease, "sleep", sleep)
+    return clock
+
+
+_RELEASE_SPAN = (999.6, 1000.0)
+
+
+def test_the_wait_ends_at_the_first_figure_measured_after_the_release(stepped_clock: _FakeClock) -> None:
+    lease = _PeekLease([999.8, 1000.0, 1000.2])
+
+    sampling_lease._await_figure_after_release(lease, _RELEASE_SPAN)
+
+    assert lease.peeks == 3, "a figure measured at the release's end is not newer than the release"
+    assert stepped_clock.sleeps == 2  # type: ignore[attr-defined]
+    assert lease.acquire_calls == [], "the wait does not take the permit"
+
+
+@pytest.mark.parametrize(
+    "measured_at",
+    [None, 1000.5, 999.0],
+    ids=["no-standing-figure", "figure-after-the-release", "figure-before-the-release"],
+)
+def test_the_wait_does_not_sleep_without_a_figure_measured_inside_the_release(
+    stepped_clock: _FakeClock,
+    measured_at: float | None,
+) -> None:
+    lease = _PeekLease([measured_at])
+
+    sampling_lease._await_figure_after_release(lease, _RELEASE_SPAN)
+
+    assert lease.peeks == 1
+    assert stepped_clock.sleeps == 0  # type: ignore[attr-defined]
+
+
+def test_the_wait_gives_up_at_its_bound(stepped_clock: _FakeClock) -> None:
+    lease = _PeekLease([999.8])
+
+    sampling_lease._await_figure_after_release(lease, _RELEASE_SPAN)
+
+    waited = stepped_clock.now - 1000.0
+    assert sampling_lease._FIGURE_AFTER_RELEASE_WAIT_SECONDS <= waited
+    assert waited < sampling_lease._FIGURE_AFTER_RELEASE_WAIT_SECONDS + 0.1
+
+
+def test_a_lease_without_the_peek_is_not_waited_on(stepped_clock: _FakeClock) -> None:
+    sampling_lease._await_figure_after_release(_FakeLease(), _RELEASE_SPAN)
+
+    assert stepped_clock.sleeps == 0  # type: ignore[attr-defined]
+
+
+def test_a_failing_peek_does_not_stop_the_acquire(stepped_clock: _FakeClock) -> None:
+    class _BrokenPeekLease(_FakeLease):
+        def peek_cleared_device_free_measured_at(self) -> float | None:
+            raise RuntimeError("peek boom")
+
+    sampling_lease._await_figure_after_release(_BrokenPeekLease(), _RELEASE_SPAN)
+
+    assert stepped_clock.sleeps == 0  # type: ignore[attr-defined]
+
+
 def _guider_with_conds() -> Any:
     import comfy.samplers as samplers
 

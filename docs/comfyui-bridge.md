@@ -493,7 +493,14 @@ Within the clock's resolution of a checkpoint, the measurement could fall on eit
 The clamp uses the lower of the two reservations to avoid overstating free VRAM. For a reading
 timestamped during the encoder release, the clamp uses the reservation after the release. The host
 records the timestamp after reading free memory, so the reading may already include the freed memory.
-Counting it twice could raise the ceiling above the card's capacity. If the lease does not report
+Counting it twice could raise the ceiling above the card's capacity. That choice leaves the freed
+memory out of the view when the reading did not include it, and a model that fits is then loaded
+partially. To avoid sizing a load on such a reading, the hook checks the standing figure's
+measurement time before it takes the first permit after a release
+(`sampling_lease.ClearanceFigurePeekLease`, `sampling_lease._await_figure_after_release`). While that
+time lies inside the release, widened by the clock's resolution on both sides, the hook waits for
+the host's next figure, for at most `_FIGURE_AFTER_RELEASE_WAIT_SECONDS`. The check and the acquire
+are separate reads, so a figure the host writes between them is taken as it is. If the lease does not report
 measurement times or the reading lacks a timestamp, the clamp uses the reservation at rebase time.
 
 A figure measured inside one of the process's own loads is ignored and the clamp in force is kept. A host

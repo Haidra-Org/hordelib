@@ -308,6 +308,68 @@ def test_the_encoder_release_is_recorded_as_a_release_span(card: _Card, monkeypa
     assert events.index("span opened") < events.index("encoder unloaded") < events.index("span closed")
 
 
+class _PeekingLease(_LoggingLease):
+    """A logging lease whose standing figure was measured at ``_RELEASE_TIME`` for its first two peeks."""
+
+    def __init__(self, call_log: list[str], name: str) -> None:
+        super().__init__(call_log, name)
+        self._peeks = 0
+
+    def peek_cleared_device_free_measured_at(self) -> float | None:
+        self._peeks += 1
+        self._call_log.append(f"{self._name} peek")
+        return _RELEASE_TIME if self._peeks < 3 else float("inf")
+
+
+_RELEASE_TIME = 1000.0
+
+
+@pytest.fixture
+def release_at_a_fixed_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hold the lease module's clock at ``_RELEASE_TIME``, so a release starts and ends at that time."""
+    monkeypatch.setattr(sampling_lease, "monotonic", lambda: _RELEASE_TIME)
+
+
+def test_the_stage_acquire_waits_for_a_figure_measured_after_the_release(
+    card: _Card,
+    release_at_a_fixed_time: None,
+) -> None:
+    """With a stage lease, the stage figure sizes the upload, so the wait reads the stage lease's figure time."""
+    sampling_lease.set_gpu_sampling_lease(_PeekingLease(card.call_log, "sampling"))
+    sampling_lease.set_gpu_stage_lease(_PeekingLease(card.call_log, "stage"))
+
+    _sample_in_prompt(_single_pass_graph(), _SINGLE_PASS_FINISHED)
+
+    assert card.call_log[:5] == ["encoder unloaded", "stage peek", "stage peek", "stage peek", "stage acquire"]
+    assert "sampling peek" not in card.call_log
+
+
+def test_the_single_sampling_acquire_waits_for_a_figure_measured_after_the_release(
+    card: _Card,
+    release_at_a_fixed_time: None,
+) -> None:
+    sampling_lease.set_gpu_sampling_lease(_PeekingLease(card.call_log, "sampling"))
+
+    _sample_in_prompt(_single_pass_graph(), _SINGLE_PASS_FINISHED)
+
+    assert card.call_log[:5] == [
+        "encoder unloaded",
+        "sampling peek",
+        "sampling peek",
+        "sampling peek",
+        "sampling acquire",
+    ]
+
+
+def test_a_kept_encoder_leaves_the_figure_unread(card: _Card, release_at_a_fixed_time: None) -> None:
+    """Without a release there is no span for a figure to fall in, so the acquire runs at once."""
+    sampling_lease.set_gpu_sampling_lease(_PeekingLease(card.call_log, "sampling"))
+
+    _sample_outside_a_prompt()
+
+    assert "sampling peek" not in card.call_log
+
+
 def test_encoder_released_before_the_single_sampling_acquire(card: _Card) -> None:
     sampling_lease.set_gpu_sampling_lease(_LoggingLease(card.call_log, "sampling"))
 

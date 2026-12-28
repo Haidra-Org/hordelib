@@ -25,7 +25,7 @@ stage lease first and, on its grant, uploads the guider's model with the call ``
 releases it and takes the sampling lease. The later ``prepare_sampling`` finds the model loaded, so the sampling
 lease covers only the denoise loop and its onset. The stage permit covers that upload alone. A host never grants a
 stage permit without a sampling permit following, and both acquires share one deadline of the acquire timeout, so
-the longest wait is unchanged. With no stage lease set the path is the single acquire above.
+the longest wait for the permits is unchanged. With no stage lease set the path is the single acquire above.
 
 A host whose grant also carries the activation room it priced for the window (:class:`ClearanceReserveLease`) bounds
 ComfyUI's memory estimate for the sampling model's load. ComfyUI sizes a partial load to leave only its own activation
@@ -58,8 +58,9 @@ from __future__ import annotations
 
 import importlib
 import threading
+import time
 from collections.abc import Callable
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Protocol, runtime_checkable
 
 from loguru import logger
@@ -108,6 +109,24 @@ class ClearanceFigureTimeLease(Protocol):
 
 
 @runtime_checkable
+class ClearanceFigurePeekLease(Protocol):
+    """An optional extension a lease implements when the time of its standing figure can be read before the acquire.
+
+    A host that grants a job early rewrites the grant's figure from each new device reading until the permit is
+    taken. A figure read while this process was releasing a text encoder may or may not include the released
+    memory, so the hook waits a short time for a later figure before it takes the permit
+    (:func:`_await_figure_after_release`). A lease without this method is acquired at once.
+    """
+
+    def peek_cleared_device_free_measured_at(self) -> float | None:
+        """Return ``time.monotonic()`` on the host when the standing figure was read, or None without one.
+
+        The call does not take the permit and does not clear the figure.
+        """
+        ...
+
+
+@runtime_checkable
 class ClearanceReserveLease(Protocol):
     """An optional extension a lease implements when its grant carries the host's activation reserve for the window.
 
@@ -121,6 +140,14 @@ class ClearanceReserveLease(Protocol):
         """Return the activation reserve (MB) the grant just acquired was priced with, once, or None."""
         ...
 
+
+_FIGURE_AFTER_RELEASE_WAIT_SECONDS: float = 1.0
+"""The longest the hook waits before an acquire for a host figure measured after its text encoder release.
+
+The host rewrites an untaken grant's figure at every control step, a fraction of a second apart, so the bound is
+reached only when the host's readings have stopped. The acquire then proceeds with the figure in place."""
+
+_FIGURE_POLL_SECONDS: float = 0.005
 
 _sampling_lease: SamplingLease | None = None
 _stage_lease: SamplingLease | None = None
@@ -244,16 +271,19 @@ def _text_encoder_still_needed() -> bool:
     return False
 
 
-def _release_text_encoders_before_wait(guider: object) -> None:
+def _release_text_encoders_before_wait(guider: object) -> tuple[float, float] | None:
     """Unload each text encoder on the sampling device whole, unless a later node of the prompt takes it; never raises.
 
     The unload is ``free_memory`` with every other loaded model kept, ComfyUI's full unload. Its ``unpatch_model`` to
     the CPU restores each unpatched weight to its recorded CPU origin, so no weight is copied back from the device.
+
+    Returns:
+        ``time.monotonic()`` before and after the release, or None when nothing was released.
     """
     try:
         device = getattr(getattr(guider, "model_patcher", None), "load_device", None)
         if device is None:
-            return
+            return None
         import comfy.model_management as model_management
 
         loaded_encoders = [
@@ -262,10 +292,10 @@ def _release_text_encoders_before_wait(guider: object) -> None:
             if _is_loaded_text_encoder(loaded_model, device)
         ]
         if not loaded_encoders:
-            return
+            return None
         if _text_encoder_still_needed():
             logger.debug("Text encoder kept on the device: a node of this prompt still to run takes it")
-            return
+            return None
         encoder_bytes = {id(loaded_model): loaded_model.model_loaded_memory() for loaded_model in loaded_encoders}
         encoder_names = [type(loaded_model.model.model).__name__ for loaded_model in loaded_encoders]
         kept_models = [
@@ -277,16 +307,67 @@ def _release_text_encoders_before_wait(guider: object) -> None:
 
         # Record the release span so the clamp adds the freed memory only if the grant's reading predates
         # the release. A reading during the release may already include that memory.
+        release_started_at = monotonic()
         with comfy_patches.own_release_span():
             unloaded_models = model_management.free_memory(_FULL_UNLOAD_BYTES, device, keep_loaded=kept_models)
+        release_ended_at = monotonic()
         released_bytes = sum(encoder_bytes.get(id(loaded_model), 0) for loaded_model in unloaded_models)
         logger.debug(
             "Released text encoder(s) {} ({} MB) to their CPU origins before the sampling lease wait",
             ", ".join(encoder_names),
             released_bytes // 2**20,
         )
+        return (release_started_at, release_ended_at) if released_bytes > 0 else None
     except Exception as e:
         logger.warning(f"Text encoder release skipped ({type(e).__name__}: {e}); the diffusion load frees its room")
+        return None
+
+
+def _await_figure_after_release(lease: SamplingLease, release_span: tuple[float, float]) -> None:
+    """Wait, within a short bound, while the lease's standing figure was measured inside the release; never raises.
+
+    A figure the host read during the release may or may not include the released memory, and the rebase then
+    counts the memory as used (:func:`comfy_patches._reservation_baseline_at`). A model that fits is loaded
+    partially on such a figure. The host's next reading settles it, and the host writes that reading into a grant
+    whose permit is not taken yet, so the permit is left alone until the figure is newer than the release.
+
+    A figure measured before the release began is not waited on, since the rebase credits the release to it.
+    Without a standing figure the host has not granted yet, and the grant to come is written from a reading at
+    that time, so the acquire runs at once. The span is widened by the clock's resolution on both sides, as the
+    rebase widens it.
+
+    Args:
+        lease: The lease whose permit the hook takes next.
+        release_span: ``time.monotonic()`` before and after the release.
+    """
+    if not isinstance(lease, ClearanceFigurePeekLease):
+        return
+    try:
+        resolution = time.get_clock_info("monotonic").resolution
+        released_from = release_span[0] - resolution
+        released_at = release_span[1] + resolution
+        deadline = monotonic() + _FIGURE_AFTER_RELEASE_WAIT_SECONDS
+        waited = False
+        while True:
+            measured_at = lease.peek_cleared_device_free_measured_at()
+            if measured_at is None or not released_from <= measured_at <= released_at:
+                break
+            if monotonic() >= deadline:
+                logger.debug(
+                    "No host figure newer than the text encoder release arrived within {:.1f}s; acquiring with the"
+                    " figure in place",
+                    _FIGURE_AFTER_RELEASE_WAIT_SECONDS,
+                )
+                return
+            waited = True
+            sleep(_FIGURE_POLL_SECONDS)
+        if waited:
+            logger.debug(
+                "Waited {:.3f}s for a host figure measured after the text encoder release",
+                monotonic() - (deadline - _FIGURE_AFTER_RELEASE_WAIT_SECONDS),
+            )
+    except Exception as e:
+        logger.warning(f"Wait for a host figure after the text encoder release skipped ({type(e).__name__}: {e})")
 
 
 def _rebase_clamp_on_grant(lease: SamplingLease) -> None:
@@ -410,7 +491,11 @@ def _sample_under_lease(
     args: tuple[object, ...],
     kwargs: dict[str, object],
 ) -> object:
-    """Run the original guider sample inside the lease, if one is set; never blocks past the acquire timeout."""
+    """Run the original guider sample inside the lease, if one is set.
+
+    The permits are waited on for at most the acquire timeout. After a text encoder release, the wait for a newer
+    host figure can add up to ``_FIGURE_AFTER_RELEASE_WAIT_SECONDS`` before it.
+    """
     # The model's RAM->VRAM move runs inside the lease and pages its weights in from the checkpoint mapping on
     # first touch; asking the OS to prefetch them now lets that disk read overlap the wait for clearance instead
     # of sitting in the sampling window.
@@ -419,7 +504,10 @@ def _sample_under_lease(
     stage_lease = _stage_lease
     acquired = False
     if lease is not None:
-        _release_text_encoders_before_wait(guider)
+        release_span = _release_text_encoders_before_wait(guider)
+        if release_span is not None:
+            # The first permit taken sizes the model's upload: the stage permit when there is one.
+            _await_figure_after_release(stage_lease if stage_lease is not None else lease, release_span)
         try:
             if stage_lease is None:
                 acquired = bool(lease.acquire(True, _acquire_timeout_seconds))
