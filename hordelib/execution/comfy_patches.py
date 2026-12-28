@@ -1232,26 +1232,27 @@ def _load_models_gpu_hijack(*args, **kwargs):
     # checkpoints either side of it, and refuses a host figure measured between them.
     with _own_load_span():
         _load_models_gpu_as_decided(*args, **kwargs)
-        _place_object_patch_modules(args[0])
+        _place_resident_model_modules(args[0])
 
 
-def _place_object_patch_modules(models: Sequence[object]) -> None:
-    """Move the module object patches of each fully loaded patcher to the patcher's load device; never raises.
+def _place_resident_model_modules(models: Sequence[object]) -> None:
+    """Move each module left off the device of a fully loaded model to the model's load device; never raises.
 
-    A node can replace a module of a model with one it built on the CPU (``ModelPatcher.add_object_patch``).
-    ComfyUI moves that module with the rest of the model inside ``ModelPatcher.load``. When the model's weights
-    are already whole on the device from an earlier job, ``partially_load`` installs the object patches and
-    returns before ``load``, so the new module stays on the CPU and the sample fails on mixed devices.
+    ComfyUI moves a model's modules inside ``ModelPatcher.load``. When the weights are already whole on the
+    device from an earlier job, ``partially_load`` swaps the object patches and returns before ``load``. Two
+    kinds of module are then left on the CPU, and the sample fails on mixed devices. One is a module a node
+    built for this job and installed with ``ModelPatcher.add_object_patch``. The other is an original module
+    that was out of the model while a patch stood in for it, since it missed the load that moved the rest.
 
     Only a model that is whole on a GPU load device is handled, which is the case of that early return. Partial
-    loads, dynamic patchers and CPU load devices are left alone. ComfyUI's loaded-weight figure does not count
-    the moved modules, and it does not count them after a full load either.
+    loads, dynamic patchers and CPU load devices are left alone. Only a module that owns a tensor off the device
+    is moved, so the modules already in place are not touched. ComfyUI's loaded-weight figure does not count a
+    moved object patch, and it does not count one after a full load either.
     """
+    from hordelib.execution.cpu_weight_retention import stash_cpu_origins
+
     for model_patcher in models:
         try:
-            object_patches = getattr(model_patcher, "object_patches", None)
-            if not object_patches:
-                continue
             load_device = getattr(model_patcher, "load_device", None)
             if load_device is None or torch.device(load_device).type == "cpu":
                 continue
@@ -1261,17 +1262,20 @@ def _place_object_patch_modules(models: Sequence[object]) -> None:
             if getattr(model, "model_lowvram", False) or getattr(model, "model_loaded_weight_memory", 0) <= 0:
                 continue
             moved = 0
-            for patch in object_patches.values():
-                if not isinstance(patch, torch.nn.Module):
-                    continue
-                tensors = itertools.chain(patch.parameters(), patch.buffers())
-                if any(tensor.device != load_device for tensor in tensors):
-                    patch.to(device=load_device)
+            for module in model.modules():
+                own_tensors = itertools.chain(module._parameters.values(), module._buffers.values())
+                if any(tensor is not None and tensor.device != load_device for tensor in own_tensors):
+                    # The load hijack records CPU origins before a load moves a model. This move stands in
+                    # for that load, so the unload can restore these weights the same way. A module whose
+                    # origins cannot be recorded is still moved, and its unload copies the weights back.
+                    with contextlib.suppress(Exception):
+                        stash_cpu_origins(module)
+                    module.to(device=load_device)
                     moved += 1
             if moved:
-                logger.debug("Moved {} object patch module(s) to {} beside the loaded model", moved, load_device)
+                logger.debug("Moved {} stray module(s) of the loaded model to {}", moved, load_device)
         except Exception as e:
-            logger.warning(f"Object patch placement skipped ({type(e).__name__}: {e})")
+            logger.warning(f"Resident model module placement skipped ({type(e).__name__}: {e})")
 
 
 def _load_models_gpu_as_decided(*args, **kwargs):
