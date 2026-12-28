@@ -563,3 +563,20 @@ def test_pipeline_run_scopes_the_clamp(init_horde: None, monkeypatch: pytest.Mon
     assert len(results) == 1
     assert model_management.get_free_memory is before, "the run must hand comfy's own reading back"
     assert observed and (observed[0] is not before) == device_is_cuda
+
+
+def test_a_figure_measured_inside_an_own_load_is_reported_as_ignored(
+    seam: _DeviceSeam,
+    clock: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lease hook can ask, without rebasing, whether the rebase would ignore a figure."""
+    seam.reserved = 22 * MB
+    assert comfy_patches.rebase_would_ignore_figure(111.0) is False, "no clamp is active"
+    with comfy_patches.free_memory_view_clamped(9373):
+        _own_load(seam, clock, monkeypatch, starts_at=110.0, ends_at=112.0, reserved_after=4926 * MB)
+
+        assert comfy_patches.rebase_would_ignore_figure(111.0) is True
+        assert comfy_patches.rebase_would_ignore_figure(105.0) is False
+        assert comfy_patches.rebase_would_ignore_figure(113.0) is False
+        assert comfy_patches.rebase_free_memory_view_clamp(5800, measured_at=111.0) is False

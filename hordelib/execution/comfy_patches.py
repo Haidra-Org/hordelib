@@ -725,6 +725,17 @@ def _measured_during_own_load(clamp: _FreeViewClamp, measured_at: float) -> bool
     return False
 
 
+def rebase_would_ignore_figure(measured_at: float) -> bool:
+    """Whether :func:`rebase_free_memory_view_clamp` would ignore a host figure measured at ``measured_at``.
+
+    True for a figure measured inside one of this process's own loads or streamed nodes while a clamp is
+    active. The clamp in force would then stay, and it can be much older than the figure. False without an
+    active clamp.
+    """
+    clamp = _active_free_view_clamp
+    return clamp is not None and _measured_during_own_load(clamp, measured_at)
+
+
 def _reservation_baseline_at(clamp: _FreeViewClamp, measured_at: float, reserved_now: int) -> int:
     """Return the baseline for allocator growth since the host reading at ``measured_at``.
 

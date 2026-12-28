@@ -510,6 +510,10 @@ next load would unload the weights the upload had just placed. The spans come fr
 load hijack takes either side of each load, and a figure within the clock's resolution of a span's edge
 counts as inside. A figure measured after the load ends is used as described above, so a sibling's release
 after the load is still credited.
+The clamp kept in that case can date from the start of the job, when another lane still held the card. If
+the grant arrives while the text encoder is uploading, a model that fits would be loaded partially on that
+older view. The wait before the first permit after a release therefore also covers a standing figure that the
+rebase would ignore (`comfy_patches.rebase_would_ignore_figure`), within the same bound.
 
 A figure measured inside a node that streamed weights is ignored the same way. A streamed component (a text
 encoder beside a kept diffusion model, or a partially loaded diffusion model) grows the allocator by its cast

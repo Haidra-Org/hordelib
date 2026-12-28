@@ -1109,3 +1109,18 @@ def test_stage_grant_reserve_bounds_the_staged_load(
         }
     ]
     assert guider_seam.call_log == ["sample"]
+
+
+def test_the_wait_covers_a_figure_the_rebase_would_ignore(
+    stepped_clock: _FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A figure measured before the release, during the encoder upload, is waited on until a newer one arrives."""
+    monkeypatch.setattr(comfy_patches, "rebase_would_ignore_figure", lambda at: at <= 999.5)
+    lease = _PeekLease([999.2, 999.2, 1000.3])
+
+    sampling_lease._await_figure_after_release(lease, _RELEASE_SPAN)
+
+    assert lease.peeks == 3
+    assert stepped_clock.sleeps == 2  # type: ignore[attr-defined]
+    assert lease.acquire_calls == [], "the wait does not take the permit"

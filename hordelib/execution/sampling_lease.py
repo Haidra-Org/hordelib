@@ -324,14 +324,18 @@ def _release_text_encoders_before_wait(guider: object) -> tuple[float, float] | 
 
 
 def _await_figure_after_release(lease: SamplingLease, release_span: tuple[float, float]) -> None:
-    """Wait, within a short bound, while the lease's standing figure was measured inside the release; never raises.
+    """Wait, within a short bound, while the rebase could not use the lease's standing figure; never raises.
 
     A figure the host read during the release may or may not include the released memory, and the rebase then
-    counts the memory as used (:func:`comfy_patches._reservation_baseline_at`). A model that fits is loaded
-    partially on such a figure. The host's next reading settles it, and the host writes that reading into a grant
-    whose permit is not taken yet, so the permit is left alone until the figure is newer than the release.
+    counts the memory as used (:func:`comfy_patches._reservation_baseline_at`). A figure the host read during
+    one of this process's own loads, such as the text encoder upload that preceded the release, is ignored by
+    the rebase, and the clamp from the start of the job stays in force
+    (:func:`comfy_patches.rebase_would_ignore_figure`). A model that fits is loaded partially in both cases.
+    The host's next reading settles it, and the host writes that reading into a grant whose permit is not taken
+    yet, so the permit is left alone until the figure is newer than the release.
 
-    A figure measured before the release began is not waited on, since the rebase credits the release to it.
+    A figure measured before the release began and outside every own load is not waited on, since the rebase
+    credits the release to it.
     Without a standing figure the host has not granted yet, and the grant to come is written from a reading at
     that time, so the acquire runs at once. The span is widened by the clock's resolution on both sides, as the
     rebase widens it.
@@ -343,6 +347,8 @@ def _await_figure_after_release(lease: SamplingLease, release_span: tuple[float,
     if not isinstance(lease, ClearanceFigurePeekLease):
         return
     try:
+        from hordelib.execution import comfy_patches
+
         resolution = time.get_clock_info("monotonic").resolution
         released_from = release_span[0] - resolution
         released_at = release_span[1] + resolution
@@ -350,11 +356,14 @@ def _await_figure_after_release(lease: SamplingLease, release_span: tuple[float,
         waited = False
         while True:
             measured_at = lease.peek_cleared_device_free_measured_at()
-            if measured_at is None or not released_from <= measured_at <= released_at:
+            if measured_at is None:
+                break
+            inside_release = released_from <= measured_at <= released_at
+            if not inside_release and not comfy_patches.rebase_would_ignore_figure(measured_at):
                 break
             if monotonic() >= deadline:
                 logger.debug(
-                    "No host figure newer than the text encoder release arrived within {:.1f}s; acquiring with the"
+                    "No host figure usable after the text encoder release arrived within {:.1f}s; acquiring with the"
                     " figure in place",
                     _FIGURE_AFTER_RELEASE_WAIT_SECONDS,
                 )
